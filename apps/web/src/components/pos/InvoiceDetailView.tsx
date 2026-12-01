@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { printSc03Receipt, consumeSc03Print, getSc03Speed, setSc03Speed, prepareSc03Printer, type Sc03Speed } from '@/lib/sc03-printer';
+import { printSc03Receipt, consumeSc03Print, getSc03Speed, setSc03Speed, prepareSc03Printer, type Sc03Speed, type Sc03ReceiptLine } from '@/lib/sc03-printer';
 import { useRouter } from 'next/navigation';
 import OwnerShell from '@/components/pos/OwnerShell';
 import StaffShell from '@/components/pos/StaffShell';
@@ -26,23 +26,35 @@ type Business = { name:string; phone:string|null; email:string|null; address:str
 type PrintSettings = { receiptHeader:string; receiptFooter:string; invoiceFooter:string; showGstin:boolean };
 type Props = { invoiceId:string; portal:'owner'|'staff' };
 
-function miniReceiptLines(invoice:Invoice,items:Item[],business:Business,language:PosLanguage,receiptHeader:string,receiptFooter:string): string[] {
+function miniReceiptLines(invoice:Invoice,items:Item[],business:Business,language:PosLanguage,receiptHeader:string,receiptFooter:string): Sc03ReceiptLine[] {
   const money=(n:number)=>'Rs.'+Number(n).toFixed(2);
   const t=posText(language);
   const header=receiptHeader.trim();
   const footer=receiptFooter.trim();
-  return [...(header?[header]:[]),business.name,invoice.invoice_number,formatDateTime(invoice.created_at),
-    ...(invoice.status==='CANCELLED'?[localizedStatus(language,'CANCELLED')]:[]),
+  // Keep the original receipt order and values; only send style hints to the
+  // SC03 bitmap renderer. Other print formats and billing logic are unchanged.
+  return [
+    ...(header?[{text:header,style:'heading' as const}]:[]),
+    {text:business.name,style:'shop'},
+    invoice.invoice_number,
+    formatDateTime(invoice.created_at),
+    ...(invoice.status==='CANCELLED'?[{text:localizedStatus(language,'CANCELLED'),style:'status' as const}]:[]),
     invoice.customers?.name||t.walkInCustomer,
     ...(invoice.customers?.phone?[invoice.customers.phone]:[]),
-    '--------------------------',
-    ...items.flatMap(item=>[item.product_name_snapshot,`${Number(item.quantity)} x ${money(item.unit_price)} = ${money(item.line_total)}`]),
-    '--------------------------',
+    {text:'--------------------------',style:'separator'},
+    ...items.flatMap(item=>[
+      {text:item.product_name_snapshot,style:'item' as const},
+      {text:`${Number(item.quantity)} x ${money(item.unit_price)} = ${money(item.line_total)}`,style:'item-detail' as const}
+    ]),
+    {text:'--------------------------',style:'separator'},
     t.discount+': '+money(invoice.discount_amount),
     'GST: '+money(Number(invoice.cgst)+Number(invoice.sgst)+Number(invoice.igst)),
-    t.total+': '+money(invoice.grand_total),
-    t.paid+': '+money(invoice.amount_paid),t.due+': '+money(invoice.amount_due),
-    t.status+': '+localizedStatus(language,invoice.payment_status),footer||uiText(language,'Thank you!','धन्यवाद!','Dhanyavaad!')];
+    {text:t.total+': '+money(invoice.grand_total),style:'total'},
+    t.paid+': '+money(invoice.amount_paid),
+    t.due+': '+money(invoice.amount_due),
+    {text:t.status+': '+localizedStatus(language,invoice.payment_status),style:'status'},
+    {text:footer||uiText(language,'Thank you!','धन्यवाद!','Dhanyavaad!'),style:'footer'}
+  ];
 }
 
 
