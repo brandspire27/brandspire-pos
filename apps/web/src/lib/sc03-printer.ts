@@ -3,6 +3,12 @@ import { sendSc03Packets, type Sc03Speed } from './sc03-transport';
 import { saveSc03PrintIntent, takeSc03PrintIntent } from './sc03-print-intent';
 export type { Sc03Speed } from './sc03-transport';
 
+/** String receipts remain supported. Objects add display styling without changing the printer protocol. */
+export type Sc03ReceiptLine = string | {
+  text: string;
+  style?: 'heading' | 'shop' | 'normal' | 'item' | 'item-detail' | 'total' | 'status' | 'footer' | 'separator';
+};
+
 type Characteristic = {
   uuid: string;
   properties: { notify: boolean; indicate: boolean; writeWithoutResponse: boolean };
@@ -96,33 +102,96 @@ export function connectSc03Printer(progress: (message:string)=>void = ()=>{}): P
   return connecting;
 }
 
-export function receiptPixels(lines: string[]): ImageData {
+/** Render legible bold, centered 58mm receipts. The SC03h bitmap transfer remains unchanged. */
+export function receiptPixels(lines: Sc03ReceiptLine[]): ImageData {
+  const WIDTH = 384; // Physically verified SC03h image width (48 bytes x 8 dots).
+  const MAX_TEXT_WIDTH = 356; // 14-dot margins on both sides.
+  const TOP_PADDING = 10;
+  const BOTTOM_PADDING = 12;
   const canvas = document.createElement('canvas');
-  canvas.width = 384;
-  const measure = canvas.getContext('2d');
-  if (!measure) throw new Error('Receipt rendering is unavailable');
-  measure.font = '22px sans-serif';
-  const wrapped: string[] = [];
-  for (const text of lines) {
-    let line = '';
-    for (const char of Array.from(text.replace(/[\x00-\x1f\x7f]/g, ' '))) {
-      if (measure.measureText(line + char).width > 360 && line) { wrapped.push(line); line = ''; }
-      line += char;
+  canvas.width = WIDTH;
+  const initialContext = canvas.getContext('2d');
+  if (!initialContext) throw new Error('Receipt rendering is unavailable');
+  const ctx: CanvasRenderingContext2D = initialContext;
+
+  type Style = Exclude<NonNullable<Extract<Sc03ReceiptLine, object>['style']>, 'separator'>;
+  type LayoutRow = { kind: 'text'; text: string; font: string; height: number } | { kind: 'rule'; height: number };
+  const layout: LayoutRow[] = [];
+  const fontFor = (style: Style): { font: string; height: number } => {
+    switch (style) {
+      case 'heading': return { font: '800 32px Arial, "Nirmala UI", sans-serif', height: 41 };
+      case 'shop': return { font: '800 30px Arial, "Nirmala UI", sans-serif', height: 39 };
+      case 'total': return { font: '800 30px Arial, "Nirmala UI", sans-serif', height: 40 };
+      case 'item': return { font: '700 26px Arial, "Nirmala UI", sans-serif', height: 35 };
+      case 'item-detail': return { font: '700 24px Arial, "Nirmala UI", sans-serif', height: 32 };
+      case 'status': return { font: '800 26px Arial, "Nirmala UI", sans-serif', height: 35 };
+      case 'footer': return { font: '700 25px Arial, "Nirmala UI", sans-serif', height: 34 };
+      default: return { font: '700 25px Arial, "Nirmala UI", sans-serif', height: 34 };
     }
-    wrapped.push(line);
+  };
+  // Word-first wrapping, then safe Unicode code-point wrapping for very long single words.
+  function wrap(text: string, font: string): string[] {
+    ctx.font = font;
+    const result: string[] = [];
+    let current = '';
+    const pushLongWord = (word: string) => {
+      for (const c of Array.from(word)) {
+        if (current && ctx.measureText(current + c).width > MAX_TEXT_WIDTH) {
+          result.push(current);
+          current = '';
+        }
+        current += c;
+      }
+    };
+    for (const word of text.split(/\s+/u)) {
+      if (!word) continue;
+      const next = current ? `${current} ${word}` : word;
+      if (ctx.measureText(next).width <= MAX_TEXT_WIDTH) { current = next; continue; }
+      if (current) { result.push(current); current = ''; }
+      if (ctx.measureText(word).width <= MAX_TEXT_WIDTH) current = word;
+      else pushLongWord(word);
+    }
+    if (current) result.push(current);
+    return result;
   }
-  const height = 24 + wrapped.length * 30;
+
+  for (const entry of lines) {
+    const text = (typeof entry === 'string' ? entry : entry.text)
+      .replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/gu, ' ').trim();
+    if (!text) continue;
+    const requestedStyle = typeof entry === 'string' ? 'normal' : (entry.style ?? 'normal');
+    if (requestedStyle === 'separator' || /^[-=_]{5,}$/u.test(text)) {
+      layout.push({ kind: 'rule', height: 18 });
+      continue;
+    }
+    const { font, height } = fontFor(requestedStyle);
+    for (const part of wrap(text, font)) layout.push({ kind: 'text', text: part, font, height });
+  }
+
+  const height = TOP_PADDING + layout.reduce((sum, row) => sum + row.height, 0) + BOTTOM_PADDING;
   if (height > 6000) throw new Error('Receipt is too long for the mini printer. Use PDF printing.');
-  canvas.height = height;
-  const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = 'white'; ctx.fillRect(0, 0, 384, height);
-  ctx.fillStyle = 'black'; ctx.font = '22px sans-serif'; ctx.textBaseline = 'top';
-  wrapped.forEach((line, index) => ctx.fillText(line, 12, 12 + index * 30));
-  return ctx.getImageData(0, 0, 384, height);
+  canvas.height = Math.max(1, height);
+  const draw = canvas.getContext('2d')!;
+  draw.fillStyle = '#fff';
+  draw.fillRect(0, 0, WIDTH, canvas.height);
+  draw.fillStyle = '#000';
+  draw.textAlign = 'center';
+  draw.textBaseline = 'top';
+  let y = TOP_PADDING;
+  for (const row of layout) {
+    if (row.kind === 'rule') {
+      draw.fillRect(14, y + 8, WIDTH - 28, 2);
+    } else {
+      draw.font = row.font;
+      draw.fillText(row.text, WIDTH / 2, y);
+    }
+    y += row.height;
+  }
+  return draw.getImageData(0, 0, WIDTH, canvas.height);
 }
 
 /** Manual action may open a chooser; checkout auto-print uses its already connected device. */
-export async function printSc03Receipt(lines: string[], progress: (message: string) => void,
+export async function printSc03Receipt(lines: Sc03ReceiptLine[], progress: (message: string) => void,
   options: {requireConnected?:boolean; speed?:Sc03Speed} = {}): Promise<void> {
   if (busy) throw new Error('A printer job is already running.');
   if (!sc03ConnectionName()) {
@@ -141,6 +210,7 @@ export async function printSc03Receipt(lines: string[], progress: (message: stri
         const i=(y*384+x)*4;
         return pixels.data[i]*299+pixels.data[i+1]*587+pixels.data[i+2]*114 < 128000;
       });
+      // Preserve the previously verified end-feed command to prevent a clipped footer.
       yield sc03Packet(0xa1,new Uint8Array([80,0]));
     }
     await sendSc03Packets(packets(),{
