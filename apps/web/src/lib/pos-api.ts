@@ -42,6 +42,12 @@ export async function addProduct(input: Record<string, unknown>) {
   return navigator.locks ? navigator.locks.request(key,send) : send();
 }
 
+export function updateProductPrice(id: string, sellingPrice: number, expectedPrice: number, operationId: string) {
+  return authenticatedApiRequest<PosResponse<{id:string;selling_price:number}>>('/pos/products/'+encodeURIComponent(id)+'/price', {
+    method: 'PATCH', body: JSON.stringify({sellingPrice,expectedPrice,operationId})
+  });
+}
+
 export function removeProduct(id: string) {
   return authenticatedApiRequest(`/pos/products/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
@@ -60,7 +66,7 @@ export function removeCustomer(id: string) {
 }
 
 export function getBillingPolicy() {
-  return authenticatedApiRequest<PosResponse<{ allowStaffDiscount: boolean; staffDiscountLimit: number; defaultPayment: string; serviceCharges?: boolean }>>('/pos/billing-policy');
+  return authenticatedApiRequest<PosResponse<{ allowStaffDiscount: boolean; staffDiscountLimit: number; defaultPayment: string; serviceCharges?: boolean; editableItemPrices?: boolean; editableProductPrices?: boolean }>>('/pos/billing-policy');
 }
 
 export function getOrganizationSettings() {
@@ -90,6 +96,10 @@ export function assertInvoiceCharges(input: Record<string,unknown>, invoice: Rec
 }
 
 export async function createInvoice(input: Record<string, unknown>) {
+  if (Array.isArray(input.items) && input.items.some(item => item.unitPrice !== undefined)) {
+    const policy = await getBillingPolicy();
+    if (!policy.data.editableItemPrices) throw new Error('Price editing is not available yet. Refresh and try again; the bill has not been saved.');
+  }
   if (Number(input.serviceCharge ?? 0) > 0) {
     const policy = await getBillingPolicy();
     if (!policy.data.serviceCharges) throw new Error('Service charges are not available yet. Refresh and try again; the bill has not been saved.');

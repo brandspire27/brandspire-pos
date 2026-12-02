@@ -1,3 +1,4 @@
+import { validUnitPrice } from './billing-price.ts';
 export type OfflineBill = { key:string; id:string; createdAt:number; input:Record<string,unknown>; lines:{name:string;quantity:number}[] };
 // Validate both before storing a new bill and before retrying a saved bill.
 // Older bills omit these fields; keep their original input and idempotency identity intact.
@@ -9,6 +10,9 @@ export function validateOfflineBillInput(input:Record<string,unknown>):Record<st
   }
   if(typeof rate!=='number'||!Number.isFinite(rate)||rate<0||rate>100){
     throw new Error('Service charge GST must be a valid percentage from 0 to 100.');
+  }
+  if(Array.isArray(input.items))for(const item of input.items){
+    if(item.unitPrice!==undefined&&!validUnitPrice(item.unitPrice))throw new Error('Enter a valid item price with up to two decimal places.');
   }
   return input;
 }

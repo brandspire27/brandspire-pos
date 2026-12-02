@@ -1,0 +1,35 @@
+import assert from 'node:assert/strict';
+import 'fake-indexeddb/auto';
+import {parseUnitPrice,billUnitPrice,billItemInput} from '../src/lib/billing-price.ts';
+import {mergeVoiceBill,voiceBillReview} from '../src/lib/voice-bill-review.ts';
+import {queueBill,pendingBill,archivePendingBill,restoreArchivedBill,removePendingBill} from '../src/lib/offline-bill.ts';
+globalThis.window=new EventTarget();
+for(const [text,value] of [['0',0],['12.50',12.5],['.75',0.75],['90.',90]])assert.equal(parseUnitPrice(text),value);
+for(const text of ['',' ','-1','1e2','NaN','Infinity','1.001','99999999999999999'])assert.equal(parseUnitPrice(text),null);
+const product={id:'milk',name:'Milk',selling_price:100,tax_rate:18,tax_inclusive:false,stock:20,unit:'ltr'};
+const context={customer:'Walk-in',customerId:'',payment:'CASH',paid:'',discountType:'PERCENT',discount:10,serviceCharge:10,serviceChargeTaxRate:5};
+const cart=[{...product,quantity:1,unitPrice:80}];
+const merged=mergeVoiceBill(cart,{items:[{product,quantity:1}]});
+assert.equal(merged[0].unitPrice,80,'speaking another unit preserves edited price');
+assert.equal(merged[0].quantity,2);
+assert.equal(merged[0].selling_price,100,'catalogue price remains untouched');
+const review=voiceBillReview(merged,context,false);
+assert.equal(review.total,180.42);assert.match(review.text,/per unit 80.00/);
+const changed=mergeVoiceBill(cart,{items:[{product,quantity:1,unitPrice:70}]});
+assert.equal(changed[0].unitPrice,70);assert.notEqual(voiceBillReview(changed,context,false).signature,review.signature);
+const inclusive={...product,selling_price:118,tax_inclusive:true};
+assert.equal(voiceBillReview(mergeVoiceBill([],{items:[{product:inclusive,quantity:2,unitPrice:94.4}]}),context,false).total,180.42);
+assert.equal(billUnitPrice({...product,unitPrice:0}),0);
+for(const unitPrice of [-1,NaN,Infinity,1.001,null,'10']){
+ assert.throws(()=>mergeVoiceBill([],{items:[{product,quantity:1,unitPrice}]}));
+ assert.throws(()=>billItemInput({...product,quantity:1,unitPrice}));
+}
+const input={items:merged.map(billItemInput),serviceCharge:10,serviceChargeTaxRate:5};
+assert.equal(input.items[0].unitPrice,80);assert.equal(input.items[0].expectedPrice,100);
+assert.equal('unitPrice' in billItemInput({...product,quantity:1}),false,'unchanged legacy invoice input remains compatible');
+await queueBill({key:'price-test',id:'price-1',createdAt:1,input,lines:[{name:'Milk',quantity:2}]});
+assert.deepEqual((await pendingBill('price-test')).input,input);
+await archivePendingBill('price-test','price-1');await restoreArchivedBill('price-test','price-1');
+assert.deepEqual((await pendingBill('price-test')).input,input,'recovery and retry preserve original catalogue and overridden bill prices');
+await removePendingBill('price-test','price-1');
+console.log('Price editing passed: zero/decimal validation, manual and AI merging, GST/discount/service totals, review invalidation, catalogue isolation and offline replay.');

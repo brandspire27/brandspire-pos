@@ -6,9 +6,11 @@ import { photoBatchKey } from '@/lib/product-photo-batch';
 import ProductBatchReview from './ProductBatchReview';
 import ProductPhotoInput from './ProductPhotoInput';
 import BillingQuickAdd, { type QuickAddedProduct } from './BillingQuickAdd';
+import BillPriceInput from './BillPriceInput';
 import { usePosLanguage, uiText } from '@/lib/pos-language';
 
 type SpeechResult = { 0?: { transcript: string }; isFinal?: boolean };
+type BillPreviewItem = { product: { id: string; name: string; selling_price: number }; quantity: number; unitPrice?: number };
 type Speech = {
   lang: string; continuous: boolean; interimResults: boolean; maxAlternatives: number;
   onresult: ((e: { resultIndex?: number; results: ArrayLike<SpeechResult> }) => void) | null;
@@ -16,7 +18,7 @@ type Speech = {
   onend: (() => void) | null;
   start(): void; abort(): void;
 };
-export default function PosAssist({ mode, onDraft, onConfirm, confirmLabel, printTargetLabel, reviewContext, getBillReview, onBatchSaved, active = true, onBusyChange, onCatalogProduct }: { mode: 'product' | 'bill'; active?: boolean; onBusyChange?: (busy: boolean) => void; onCatalogProduct?: (product: QuickAddedProduct) => void; onBatchSaved?: () => void | Promise<void>; onDraft: (value: Record<string, unknown>) => void; onConfirm?: (value: Record<string, unknown>, printAfterSave: boolean) => Promise<void>; confirmLabel?: string; printTargetLabel?: string; reviewContext?: string; getBillReview?: (value:Record<string,unknown>,hindi:boolean)=>{text:string;signature:string;total:number} }) {
+export default function PosAssist({ mode, onDraft, onConfirm, confirmLabel, printTargetLabel, reviewContext, getBillReview, onBatchSaved, active = true, onBusyChange, onCatalogProduct, editableItemPrices = false }: { mode: 'product' | 'bill'; active?: boolean; editableItemPrices?: boolean; onBusyChange?: (busy: boolean) => void; onCatalogProduct?: (product: QuickAddedProduct) => void; onBatchSaved?: () => void | Promise<void>; onDraft: (value: Record<string, unknown>) => void; onConfirm?: (value: Record<string, unknown>, printAfterSave: boolean) => Promise<void>; confirmLabel?: string; printTargetLabel?: string; reviewContext?: string; getBillReview?: (value:Record<string,unknown>,hindi:boolean)=>{text:string;signature:string;total:number} }) {
   const uiLanguage = usePosLanguage();
   const t = (en: string, hi: string, hinglish: string) => uiText(uiLanguage, en, hi, hinglish);
   const [text, setText] = useState('');
@@ -27,6 +29,21 @@ export default function PosAssist({ mode, onDraft, onConfirm, confirmLabel, prin
   const [saved, setSaved] = useState('');
   const [speechLanguage,setSpeechLanguage] = useState('hi-IN');
   const [preview, setPreview] = useState<Record<string, unknown> | null>(null);
+  const invalidBillPrices = useRef(new Set<number>());
+  const [invalidPriceCount, setInvalidPriceCount] = useState(0);
+  function clearPriceValidity() {
+    invalidBillPrices.current.clear();
+    setInvalidPriceCount(0);
+  }
+  function setPriceValidity(index: number, valid: boolean) {
+    if (valid) invalidBillPrices.current.delete(index);
+    else {
+      invalidBillPrices.current.add(index);
+      reviewed.current = '';
+      window.speechSynthesis?.cancel();
+    }
+    setInvalidPriceCount(invalidBillPrices.current.size);
+  }
   const [addingMissing, setAddingMissing] = useState<string | null>(null);
   const missingProducts = Array.isArray(preview?.missingProducts) ? preview.missingProducts as {name:string;quantity:number}[] : [];
   const missingNames = [...new Set(missingProducts.map(item=>item.name))];
@@ -51,7 +68,7 @@ export default function PosAssist({ mode, onDraft, onConfirm, confirmLabel, prin
   const reviewFn=useRef(getBillReview);reviewFn.current=getBillReview;
   const reviewed=useRef('');
   let billReview:{text:string;signature:string;total:number}|undefined;let reviewError='';
-  if(preview&&mode==='bill'&&getBillReview&&!missingProducts.length){try{billReview=getBillReview(preview,uiLanguage==='hi');}catch(e){reviewError=e instanceof Error?e.message:t('Please check the bill.','कृपया बिल जाँचें।','Bill check karein.');}}
+  if(preview&&mode==='bill'&&getBillReview&&!missingProducts.length&&!invalidPriceCount){try{billReview=getBillReview(preview,uiLanguage==='hi');}catch(e){reviewError=e instanceof Error?e.message:t('Please check the bill.','कृपया बिल जाँचें।','Bill check karein.');}}
   const [audioHelp, setAudioHelp] = useState(true);
   const [online, setOnline] = useState(true);
   function updateBusy(value: boolean) {
@@ -90,6 +107,7 @@ export default function PosAssist({ mode, onDraft, onConfirm, confirmLabel, prin
     window.speechSynthesis.speak(utterance);
   }
   function readPreview(value: Record<string, unknown>) {
+    if (mode === 'bill' && invalidBillPrices.current.size) return;
     if(mode==='bill'&&Array.isArray(value.missingProducts)&&value.missingProducts.length){reviewed.current='';say(t('Some products are missing. Add them below before saving the bill.','कुछ सामान सूची में नहीं हैं। बिल सेव करने से पहले नीचे जोड़ें।','Kuch products list mein nahi hain. Bill save karne se pehle neeche jodein.'));return;}
     if(mode==='product'&&Array.isArray(value.products)){say(`${value.products.length} ${hindi?'उत्पाद मिले। हर लाइन की कीमत जाँचकर सेव करें।':'products found. Review each price, then save selected products.'}`);return;}
     if(mode==='bill'&&reviewFn.current){const review=reviewFn.current(value,hindi);reviewed.current=review.signature;say(`${review.text} ${hindi?'सही है तो केवल सेव करें या सेव और प्रिंट करें चुनें।':'If correct, choose Save Only or Save and Print.'}`);return;}
@@ -138,7 +156,7 @@ export default function PosAssist({ mode, onDraft, onConfirm, confirmLabel, prin
     if (!activeRef.current || inFlight.current || batchOpen || !navigator.onLine) return;
     stopListening();
     window.speechSynthesis?.cancel();
-    pending.current=null;setPreview(null);reviewed.current='';
+    pending.current=null;setPreview(null);clearPriceValidity();reviewed.current='';
     const browser = window as unknown as { SpeechRecognition?: new () => Speech; webkitSpeechRecognition?: new () => Speech };
     const Constructor = browser.SpeechRecognition ?? browser.webkitSpeechRecognition;
     if (!Constructor) { setVoiceAvailable(false); setShowTextFallback(true); return; }
@@ -198,7 +216,7 @@ export default function PosAssist({ mode, onDraft, onConfirm, confirmLabel, prin
     const attempt = ++draftAttempt.current;
     const controller = new AbortController(); draftController.current = controller;
     const currentAttempt = () => mounted.current && activeRef.current && draftAttempt.current === attempt;
-    pending.current = null; setPreview(null); setAddingMissing(null);
+    pending.current = null; setPreview(null); clearPriceValidity(); setAddingMissing(null);
     updateBusy(true); setError(''); setSaved('');
     try {
       const result = await authenticatedApiRequest<{ data: Record<string, unknown> }>('/pos/assist/draft', { method: 'POST', signal: controller.signal, body: JSON.stringify({ mode, text: instructions, image, batch: mode === 'product' && !!image, allowMissingProducts: mode === 'bill' }) });
@@ -211,6 +229,7 @@ export default function PosAssist({ mode, onDraft, onConfirm, confirmLabel, prin
   }
   async function confirm(printAfterSave = false) {
     if (!activeRef.current || !pending.current || !onConfirm || inFlight.current) return;
+    if (mode === 'bill' && invalidBillPrices.current.size) return;
     if (Array.isArray(pending.current.missingProducts) && pending.current.missingProducts.length) return;
     inFlight.current = true; operation.current = 'save'; updateBusy(true); setError('');
     try {
@@ -218,7 +237,7 @@ export default function PosAssist({ mode, onDraft, onConfirm, confirmLabel, prin
       await onConfirm(pending.current, printAfterSave);
       pending.current = null;
       if (!mounted.current) return;
-      setPreview(null); setText(''); setImage(undefined);
+      setPreview(null); clearPriceValidity(); setText(''); setImage(undefined);
       setSaved(mode === 'product' ? t('Product saved.','उत्पाद सेव हो गया।','Product save ho gaya.') : t('Bill saved.','बिल सेव हो गया।','Bill save ho gaya.'));
       say(hindi ? (mode === 'product' ? 'माल सेव हो गया।' : 'बिल सेव हो गया।') : 'Saved successfully.');
     } catch (e) { if (mounted.current) setError(e instanceof Error ? e.message : t('Could not save.','सेव नहीं हुआ।','Save nahi hua.')); }
@@ -227,22 +246,30 @@ export default function PosAssist({ mode, onDraft, onConfirm, confirmLabel, prin
   function editPreview(key: string, value: unknown) {
     const next = { ...pending.current, [key]: value }; pending.current = next; setPreview(next);
   }
+  function editBillPrice(index: number, unitPrice: number) {
+    if (!activeRef.current || inFlight.current || !editableItemPrices || !pending.current || !Array.isArray(pending.current.items)) return;
+    const items = (pending.current.items as BillPreviewItem[]).map((item, position) => position === index ? { ...item, unitPrice } : item);
+    const next = { ...pending.current, items };
+    pending.current = next; setPreview(next); reviewed.current = ''; setError('');
+    window.speechSynthesis?.cancel();
+  }
   function applyDraft() {
     if (missingProducts.length) return;
+    if (mode === 'bill' && invalidBillPrices.current.size) return;
     if (!activeRef.current || inFlight.current) return;
     const value = pending.current;
     if (!value) return;
     pending.current = null;
     try {
       onDraft(value);
-      setPreview(null); setText(''); setImage(undefined); setError('');
+      setPreview(null); clearPriceValidity(); setText(''); setImage(undefined); setError('');
     } catch (e) {
       pending.current = value;
       setError(e instanceof Error ? e.message : t('Could not apply draft.','ड्राफ्ट लागू नहीं हुआ।','Draft apply nahi hua.'));
     }
   }
   const instructionsField = <div className="field"><label htmlFor={`assist-${mode}`}>{mode === 'bill' ? t('Your instructions','आपके निर्देश','Aapke instructions') : t('Instructions','क्या करना है?','Kya karna hai?')}</label><textarea ref={textInput} id={`assist-${mode}`} className="input" rows={3} maxLength={2000} value={text} disabled={!active || busy || listening || batchOpen} onChange={e => { setText(e.target.value); pending.current = null; setPreview(null); }} /></div>;
-  const saveDisabled = !active || busy || listening || !online || !!reviewError || missingProducts.length > 0;
+  const saveDisabled = !active || busy || listening || !online || !!reviewError || missingProducts.length > 0 || invalidPriceCount > 0;
   const previewDisabled = !active || busy || listening || !online || batchOpen || (!text.trim() && !image);
   const languageControl = <label className={mode === 'bill' ? 'voice-counter-language' : undefined}>{t('Voice language','बोलने की भाषा','Bolne ki bhasha')} <select className="select" value={speechLanguage} disabled={!active||listening||busy||batchOpen} onChange={e=>setSpeechLanguage(e.target.value)}><option value="hi-IN">{t('Hindi / Hinglish','हिंदी / हिंग्लिश','Hindi / Hinglish')}</option><option value="en-IN">{t('English (India)','अंग्रेज़ी (भारत)','English (India)')}</option></select></label>;
   const microphone = <button type="button" className="voice-counter-mic" aria-pressed={listening} disabled={!active || busy || !online || batchOpen || voiceAvailable===false} onClick={()=>listening ? stopListening() : listen()}>{listening ? t('⏹ Listening… Stop','⏹ सुन रहे हैं… रोकें','⏹ Sun rahe hain… Rokein') : t('🎙 Tap and speak','🎙 यहाँ दबाकर बोलें','🎙 Yahan dabakar bolein')}</button>;
@@ -289,9 +316,12 @@ export default function PosAssist({ mode, onDraft, onConfirm, confirmLabel, prin
             readPreview(next);
           }}/ >}
       </div>}
-      <button type="button" className="btn" disabled={!!reviewError||busy||listening} onClick={()=>{try{readPreview(preview);}catch(e){setError(e instanceof Error?e.message:t('Please check details.','कृपया जानकारी जाँचें।','Jaankari check karein.'));}}}>{t('🔊 Listen again','🔊 फिर सुनें','🔊 Phir sunein')}</button>
+      <button type="button" className="btn" disabled={!!reviewError||busy||listening||invalidPriceCount>0} onClick={()=>{try{readPreview(preview);}catch(e){setError(e instanceof Error?e.message:t('Please check details.','कृपया जानकारी जाँचें।','Jaankari check karein.'));}}}>{t('🔊 Listen again','🔊 फिर सुनें','🔊 Phir sunein')}</button>
       {mode === 'product' ? <p>{String(preview.name)} · {preview.selling_price == null ? t('Price missing — enter manually','कीमत नहीं मिली — खुद भरें','Price nahi mila — khud bharein') : `₹${Number(preview.selling_price).toFixed(2)}`}</p>
-        : <ul>{(preview.items as { product: { id: string; name: string; selling_price: number }; quantity: number }[]).map(item => <li key={item.product.id}>{item.product.name} × {item.quantity} · ₹{Number(item.product.selling_price).toFixed(2)} {t('each','प्रति इकाई','prati unit')}</li>)}</ul>}
+        : <><ul>{(preview.items as BillPreviewItem[]).map((item,index) => <li key={`${item.product.id}:${index}`} style={{marginBlock:'0.75rem'}}><strong>{item.product.name}</strong> × {item.quantity}
+          {editableItemPrices ? <BillPriceInput name={item.product.name} language={uiLanguage} value={Number(item.unitPrice ?? item.product.selling_price)} disabled={!active||busy||listening} onChange={price=>editBillPrice(index,price)} onValidityChange={valid=>setPriceValidity(index,valid)}/>
+            : <> · ₹{Number(item.unitPrice ?? item.product.selling_price).toFixed(2)} {t('each','प्रति इकाई','prati unit')}</>}
+        </li>)}</ul>{editableItemPrices&&<p className="muted">{t('Changed prices apply to this bill only.','बदली हुई कीमतें केवल इस बिल पर लागू होंगी।','Badle hue prices sirf is bill par lagenge.')}</p>}</>}
       {mode === 'product' && onConfirm && <fieldset disabled={busy} style={{border:0,padding:0}}>
         <label>{t('Name','नाम','Naam')}<input className="input" value={String(preview.name ?? '')} onChange={e=>editPreview('name',e.target.value)} /></label>
         <label>{t('Price per unit (₹)','प्रति इकाई कीमत (₹)','Har unit ka price (₹)')}<input className="input" type="number" min="0" step="0.01" value={preview.selling_price == null ? '' : Number(preview.selling_price)} onChange={e=>editPreview('selling_price',e.target.value === '' ? null : Number(e.target.value))} /></label>
@@ -309,8 +339,8 @@ export default function PosAssist({ mode, onDraft, onConfirm, confirmLabel, prin
           <button type="button" className="btn btn-primary" disabled={saveDisabled} onClick={()=>void confirm(true)}>{t('Save & Print','सेव और प्रिंट करें','Save aur print karein')}</button>
         </div>
       </> : <button type="button" className="btn btn-primary voice-counter-save" disabled={saveDisabled || preview.selling_price == null || !String(preview.name??'').trim()} onClick={()=>void confirm()}>{busy ? t('Saving…','सेव हो रहा है…','Save ho raha hai…') : confirmLabel ?? t('✓ Confirm & save product','✓ सही है, माल सेव करें','✓ Sahi hai, maal save karein')}</button>)}
-      <button type="button" className="btn" disabled={busy || listening || missingProducts.length>0} onClick={applyDraft}>{t('✎ Edit details','✎ सुधारें','✎ Sudharein')}</button>
-      <button type="button" className="btn" disabled={busy} onClick={() => { pending.current = null; setPreview(null); }}>{t('Discard draft','रद्द करें','Radd karein')}</button>
+      <button type="button" className="btn" disabled={busy || listening || missingProducts.length>0 || invalidPriceCount>0} onClick={applyDraft}>{t('✎ Edit details','✎ सुधारें','✎ Sudharein')}</button>
+      <button type="button" className="btn" disabled={busy} onClick={() => { pending.current = null; setPreview(null); clearPriceValidity(); }}>{t('Discard draft','रद्द करें','Radd karein')}</button>
     </div>}
     {busy && <p role="status">{t('Please wait…','थोड़ा रुकिए…','Thoda rukiye…')}</p>}
   </section>;

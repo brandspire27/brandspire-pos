@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, InternalServerErrorException, NotFoundException, Param, Post, Put, Query, Req, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, InternalServerErrorException, NotFoundException, Param, Patch, Post, Put, Query, Req, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { PosService } from './pos.service';
 import { PosAuthGuard, type PosRequest } from './pos-auth.guard';
@@ -83,6 +83,11 @@ export class PosController {
   async createProduct(@Req() request: PosRequest, @Body() body: unknown) {
     const id = await this.pos.createProduct(request.organizationId!, request.ownerUserId!, body);
     return { success: true, data: { id } };
+  }
+
+  @Patch('products/:id/price')
+  async updateProductPrice(@Req() request: PosRequest, @Param('id') id: string, @Body() body: unknown) {
+    return { success: true, data: await this.pos.updateProductPrice(request.organizationId!, request.ownerUserId!, request.ownerRole!, id, body) };
   }
 
   @Delete('products/:id')

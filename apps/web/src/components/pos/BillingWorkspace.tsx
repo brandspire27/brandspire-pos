@@ -22,13 +22,15 @@ import { pendingBills,queueBill } from '@/lib/offline-bill';
 import PendingOfflineBill from './PendingOfflineBill';
 import { mergeVoiceBill,voiceBillReview } from '@/lib/voice-bill-review';
 import QuantityInput from './QuantityInput';
+import BillPriceInput from './BillPriceInput';
+import { billUnitPrice, billItemInput } from '@/lib/billing-price';
 import { billingQuantity } from '@/lib/billing-quantity';
 
 type Product={id:string;name:string;sku:string|null;barcode:string|null;selling_price:number;tax_rate:number;tax_inclusive:boolean;stock:number;unit:string};
 type Customer={id:string;name:string;phone:string|null};
-type CartItem=Product&{quantity:number};
+type CartItem=Product&{quantity:number;unitPrice?:number};
 type Props={portal:'owner'|'staff'};
-type BillingPolicy={allowStaffDiscount:boolean;staffDiscountLimit:number;defaultPayment:string;serviceCharges?:boolean};
+type BillingPolicy={allowStaffDiscount:boolean;staffDiscountLimit:number;defaultPayment:string;serviceCharges?:boolean;editableItemPrices?:boolean};
 
 function mergeProducts(...lists:Product[][]){
   const byId=new Map<string,Product>();
@@ -61,6 +63,16 @@ export default function BillingWorkspace({portal}:Props){
   const[customers,setCustomers]=useState<Customer[]>([]);
   const[cart,setCart]=useState<CartItem[]>([]);
   const[query,setQuery]=useState('');
+  const[invalidPrices,setInvalidPrices]=useState<Record<string,boolean>>({});
+  const hasInvalidPrices=cart.some(item=>invalidPrices[item.id]);
+  function priceValidity(id:string,valid:boolean){setInvalidPrices(current=>{
+    if(Boolean(current[id])===!valid)return current;
+    const next={...current};if(valid)delete next[id];else next[id]=true;return next;
+  });}
+  function setItemPrice(id:string,unitPrice:number){
+    if(submitting.current)return;
+    setCart(current=>current.map(item=>item.id===id?{...item,unitPrice}:item));
+  }
   const productSearch=useRef<HTMLInputElement>(null);
   const[customerId,setCustomerId]=useState('');
   const [customerDetails,setCustomerDetails]=useState<CustomerDetails>({name:'',phone:''});
@@ -221,7 +233,7 @@ export default function BillingWorkspace({portal}:Props){
   const estimated=useMemo(()=>{
     let base=0,tax=0;
     for(const item of cart){
-      const gross=Number(item.selling_price)*item.quantity;const rate=Number(item.tax_rate)/100;
+      const gross=billUnitPrice(item)*item.quantity;const rate=Number(item.tax_rate)/100;
       if(item.tax_inclusive&&rate>0){const taxable=gross/(1+rate);base+=taxable;tax+=gross-taxable;}else{base+=gross;tax+=gross*rate;}
     }
     const rawDiscount=effectiveType==='PERCENT'?base*Math.min(Math.max(effectiveDiscount,0),100)/100:Math.min(Math.max(effectiveDiscount,0),base);
@@ -305,6 +317,7 @@ export default function BillingWorkspace({portal}:Props){
   async function createBill(items=cart, fromAssistant=false, printAfterSave=false){
     if(recovery){setError(tr("Restore the saved draft before creating a new bill.","नया बिल बनाने से पहले पिछला अधूरा बिल खोलें।","Naya bill banane se pehle pichhla adhoora bill kholein."));if(fromAssistant)throw new Error(tr("Restore the saved draft first.","पहले अधूरा बिल खोलें।","Pehle adhoora bill kholein."));return;}
     if(!org||items.length===0||submitting.current){if(fromAssistant)throw new Error(tr("Wait for the current bill to finish.","मौजूदा बिल पूरा होने तक रुकें।","Abhi ka bill poora hone tak rukein."));return;}
+    if(hasInvalidPrices){setError(tr('Check the item prices before saving.','सेव करने से पहले सामान की कीमत जाँचें।','Save karne se pehle item prices check karein.'));if(fromAssistant)throw new Error('Check the item prices before saving.');return;}
     submitting.current=true;
     draftGeneration.current++;
     setCreating(true);setError('');setSuccess(null);
@@ -313,6 +326,7 @@ export default function BillingWorkspace({portal}:Props){
       if(!Number.isFinite(Number(serviceCharge))||Number(serviceCharge)<0||!Number.isFinite(Number(serviceChargeTaxRate))||Number(serviceChargeTaxRate)<0||Number(serviceChargeTaxRate)>100)throw new Error(tr('Enter a valid service charge and GST rate.','सही सेवा शुल्क और GST दर भरें।','Sahi service charge aur GST rate bharein.'));
       if(Number(serviceCharge)>0&&!policy.serviceCharges)throw new Error(tr('Service charges are not available yet. Reconnect and refresh.','सेवा शुल्क अभी उपलब्ध नहीं है। इंटरनेट जोड़कर रिफ्रेश करें।','Service charges abhi available nahi hain. Internet jodkar refresh karein.'));
       if(!workspaceUid.current||getFirebaseAuth().currentUser?.uid!==workspaceUid.current)throw new Error(tr("Your login changed. Reload before billing.","आपका लॉगिन बदल गया। बिल बनाने से पहले पेज दोबारा खोलें।","Aapka login badal gaya. Bill banane se pehle page dobara kholein."));
+      if(items.some(item=>item.unitPrice!==undefined)&&!policy.editableItemPrices)throw new Error(tr('Reconnect and refresh to edit bill prices.','बिल की कीमत बदलने के लिए इंटरनेट जोड़कर रिफ्रेश करें।','Bill prices edit karne ke liye reconnect aur refresh karein.'));
       const customerName=customerDetails.name.trim();
       const customerPhone=customerDetails.phone.replace(/[\s().-]/g,'');
       if(Boolean(customerName)!==Boolean(customerPhone))throw new Error(tr("Enter both the customer name and mobile number, or leave both blank for Walk-in.","ग्राहक का नाम और मोबाइल नंबर दोनों भरें, या Walk-in के लिए दोनों खाली छोड़ें।","Customer ka naam aur mobile number dono bharein, ya Walk-in ke liye dono khaali chhodein."));
@@ -349,7 +363,7 @@ export default function BillingWorkspace({portal}:Props){
       const input={
         customerId:invoiceCustomerId,
         customerDetails:invoiceCustomerDetails,
-        items:items.map(item=>({productId:item.id,quantity:item.quantity,expectedPrice:Number(item.selling_price),expectedTax:Number(item.tax_rate),expectedInclusive:Boolean(item.tax_inclusive)})),
+        items:items.map(billItemInput),
         discountType:effectiveType,
         discountValue:effectiveDiscount,
         ...(Number(serviceCharge||0)>0?{serviceCharge:Math.round(Number(serviceCharge)*100)/100,serviceChargeTaxRate:Number(serviceChargeTaxRate||0)}:{}),
@@ -367,7 +381,7 @@ export default function BillingWorkspace({portal}:Props){
         if(offlineLoaded&&(!uid||!readOfflineWorkspace(uid,portal)))throw new Error(tr("Offline access expired. Connect and reload before another sale.","ऑफलाइन एक्सेस खत्म हो गया। अगली बिक्री से पहले इंटरनेट जोड़कर पेज दोबारा खोलें।","Offline access khatam ho gaya. Agli sale se pehle internet jodkar page dobara kholein."));
         if(!['CASH','CREDIT'].includes(paymentMethod))throw new Error(tr("Offline saving supports cash or credit only. Online payments need a connection.","ऑफलाइन केवल नकद या उधार सेव कर सकते हैं। ऑनलाइन भुगतान के लिए इंटरनेट चाहिए।","Offline sirf cash ya udhaar save kar sakte hain. Online payment ke liye internet chahiye."));
         if(items.some(item=>item.quantity>Number(item.stock)))throw new Error(tr("Insufficient cached stock.","सेव की गई सूची में पर्याप्त स्टॉक नहीं है।","Save ki gayi list mein kaafi stock nahi hai."));
-        await queueBill({key:offlineKey,id:pendingInvoice.current.id,createdAt:Date.now(),lines:items.map(item=>({name:item.name,quantity:item.quantity})),input:{...input,clientInvoiceId:pendingInvoice.current.id,items:items.map(item=>({productId:item.id,quantity:item.quantity,expectedPrice:Number(item.selling_price),expectedTax:Number(item.tax_rate),expectedInclusive:item.tax_inclusive}))}},Object.fromEntries(items.map(item=>[item.id,Number(item.stock)])));
+        await queueBill({key:offlineKey,id:pendingInvoice.current.id,createdAt:Date.now(),lines:items.map(item=>({name:item.name,quantity:item.quantity})),input:{...input,clientInvoiceId:pendingInvoice.current.id,items:items.map(billItemInput)}},Object.fromEntries(items.map(item=>[item.id,Number(item.stock)])));
         if(!fromAssistant)setAiOpened(false);
         clearRecovery(offlineKey);pendingInvoice.current=null;setCart([]);setCustomerId('');setCustomerDetails({name:'',phone:''});setDiscountValue('0');setServiceCharge('0');setServiceChargeTaxRate('0');setAmountPaid('');
         setError(tr("Bill is safe on this device. Confirmation is pending; sync when internet returns.","बिल इस डिवाइस पर सुरक्षित है। अभी पुष्टि बाकी है; इंटरनेट आने पर सिंक करें।","Bill is device par surakshit hai. Abhi confirmation baaki hai; internet aane par sync karein."));
@@ -463,7 +477,7 @@ export default function BillingWorkspace({portal}:Props){
     {recoveryReady&&cart.length>0&&!storageError&&<p role="status">{tr('Draft saved on this device. The bill is final only after server confirmation.','अधूरा बिल इस डिवाइस पर सुरक्षित है। सर्वर की पुष्टि के बाद ही बिल पूरा होगा।','Adhoora bill is device par surakshit hai. Server ki pushti ke baad hi bill poora hoga.')}</p>}
     {error&&<div className="form-error" role="alert">{error}</div>}
     {success&&<div className="bill-success" role="status"><div><span>{t.billCreated}</span><h2>{success.invoiceNumber}</h2><p>{formatINR(success.total)} · {t.stockUpdated}</p></div><div className="hero-actions" style={{marginTop:0}}>{success.id&&<button className="btn btn-primary" onClick={()=>router.push(`${base}/invoice?id=${success.id}`)}>{tr('View receipt','रसीद देखें','Receipt dekhein')}</button>}<button className="btn" onClick={()=>setSuccess(null)}>{t.newBill}</button></div></div>}
-    {aiOpened&&<div hidden={billingMode!=='ai'}><PosAssist mode="bill" active={billingMode==='ai'} onBusyChange={setAssistantBusy} onCatalogProduct={product=>setProducts(current=>mergeProducts(current,[product]))} getBillReview={(draft,hindi)=>voiceBillReview(mergeVoiceBill(cart,draft),{customer:customerDetails.name.trim()||customers.find(c=>c.id===customerId)?.name||(hindi?'बिना नाम के ग्राहक':'Walk-in'),customerId,customerPhone:customerDetails.phone,payment:paymentMethod,paid:amountPaid,discountType:effectiveType,discount:effectiveDiscount,serviceCharge:Number(serviceCharge||0),serviceChargeTaxRate:Number(serviceChargeTaxRate||0)},hindi)} printTargetLabel={printTarget==='sc03'?'SC03h Bluetooth':tr('System printer / PDF','सिस्टम प्रिंटर / PDF','System printer / PDF')} reviewContext={`${tr('Adds to current cart','मौजूदा बिल में जुड़ेंगे','Abhi ke bill mein judenge')} (${cart.length}). ${t.customer}: ${customerDetails.name.trim()||customers.find(c=>c.id===customerId)?.name||t.walkInCustomer}. ${t.payment}: ${paymentMethod}. ${t.amountPaid}: ${amountPaid||(paymentMethod==='CREDIT'?'0':tr('Full amount','पूरी रकम','Poori rakam'))}. ${t.discount}: ${effectiveDiscount}${effectiveType==='PERCENT'?'%':' INR'}. ${tr('Open Customer, payment & printer below to change these details.','इन्हें बदलने के लिए नीचे ग्राहक, भुगतान और प्रिंटर खोलें।','Inhein badalne ke liye neeche Customer, payment aur printer kholein.')}`} onConfirm={(draft, printAfterSave)=>{
+    {aiOpened&&<div hidden={billingMode!=='ai'}><PosAssist mode="bill" editableItemPrices={!!policy.editableItemPrices} active={billingMode==='ai'} onBusyChange={setAssistantBusy} onCatalogProduct={product=>setProducts(current=>mergeProducts(current,[product]))} getBillReview={(draft,hindi)=>voiceBillReview(mergeVoiceBill(cart,draft),{customer:customerDetails.name.trim()||customers.find(c=>c.id===customerId)?.name||(hindi?'बिना नाम के ग्राहक':'Walk-in'),customerId,customerPhone:customerDetails.phone,payment:paymentMethod,paid:amountPaid,discountType:effectiveType,discount:effectiveDiscount,serviceCharge:Number(serviceCharge||0),serviceChargeTaxRate:Number(serviceChargeTaxRate||0)},hindi)} printTargetLabel={printTarget==='sc03'?'SC03h Bluetooth':tr('System printer / PDF','सिस्टम प्रिंटर / PDF','System printer / PDF')} reviewContext={`${tr('Adds to current cart','मौजूदा बिल में जुड़ेंगे','Abhi ke bill mein judenge')} (${cart.length}). ${t.customer}: ${customerDetails.name.trim()||customers.find(c=>c.id===customerId)?.name||t.walkInCustomer}. ${t.payment}: ${paymentMethod}. ${t.amountPaid}: ${amountPaid||(paymentMethod==='CREDIT'?'0':tr('Full amount','पूरी रकम','Poori rakam'))}. ${t.discount}: ${effectiveDiscount}${effectiveType==='PERCENT'?'%':' INR'}. ${tr('Open Customer, payment & printer below to change these details.','इन्हें बदलने के लिए नीचे ग्राहक, भुगतान और प्रिंटर खोलें।','Inhein badalne ke liye neeche Customer, payment aur printer kholein.')}`} onConfirm={(draft, printAfterSave)=>{
       const next=mergeVoiceBill(cart,draft);
       return createBill(next,true,printAfterSave);
     }} onDraft={draft=>{
@@ -530,13 +544,13 @@ export default function BillingWorkspace({portal}:Props){
           </ul>:!catalogBusy&&!remoteMatches?.failed&&<div className="catalog-search-state" role="status"><p>{t.noMatchingProducts}</p>{online&&!offlineLoaded?<button type="button" className="btn btn-primary" disabled={creating||quickAddBusy} onClick={()=>setBarcodeDraft({name:searchText,barcode:'',nonce:Date.now()})}>{tr('Add','जोड़ें','Add')} “{searchText}”</button>:<p>{tr('Connect to the internet to save a new catalog product.','नया सामान सूची में सेव करने के लिए इंटरनेट जोड़ें।','Naya product catalog mein save karne ke liye internet jodein.')}</p>}</div>}
         </>}
       </section>
-      <section className="card bill-cart"><div className="bill-cart-head"><div><span className="page-kicker">{t.currentBill}</span><h2>{cart.length} {cart.length===1?t.item:t.items}</h2></div><button type="button" className="text-danger" onClick={()=>{draftGeneration.current++;setCart([]);}}>{t.clear}</button></div><div className="cart-list">{cart.length===0?<div className="empty-state bill-empty"><span className="empty-receipt" aria-hidden="true">▤</span><strong>{t.startProduct}</strong><br/>{t.searchTapAdd}</div>:cart.map(item=><div className="cart-row" key={item.id}><div><strong>{item.name}</strong><small>{formatINR(item.selling_price)} · {Number(item.tax_rate)}% GST</small></div><div className="qty-control" aria-label={`${item.name}: ${t.quantity}`}><button type="button" aria-label={`${tr('Reduce quantity','मात्रा घटाएँ','Matra ghatayein')}: ${item.name}`} onClick={()=>setQuantity(item.id,item.quantity-1)}>-</button><QuantityInput name={item.name} value={item.quantity} stock={Number(item.stock)} onCommit={quantity=>setQuantity(item.id,quantity)}/><button type="button" aria-label={`${tr('Increase quantity','मात्रा बढ़ाएँ','Matra badhayein')}: ${item.name}`} onClick={()=>setQuantity(item.id,item.quantity+1)}>+</button></div><strong>{formatINR(Number(item.selling_price)*item.quantity)}</strong><button type="button" aria-label={`${t.remove}: ${item.name}`} className="cart-remove" onClick={()=>setCart(c=>c.filter(x=>x.id!==item.id))}>×</button></div>)}</div>
+      <section className="card bill-cart"><div className="bill-cart-head"><div><span className="page-kicker">{t.currentBill}</span><h2>{cart.length} {cart.length===1?t.item:t.items}</h2></div><button type="button" className="text-danger" onClick={()=>{draftGeneration.current++;setCart([]);}}>{t.clear}</button></div><div className="cart-list">{cart.length===0?<div className="empty-state bill-empty"><span className="empty-receipt" aria-hidden="true">▤</span><strong>{t.startProduct}</strong><br/>{t.searchTapAdd}</div>:cart.map(item=><div className="cart-row" key={item.id}><div><strong>{item.name}</strong><small>{Number(item.tax_rate)}% GST</small>{policy.editableItemPrices?<BillPriceInput name={item.name} value={billUnitPrice(item)} language={language} disabled={creating} onChange={price=>setItemPrice(item.id,price)} onValidityChange={valid=>priceValidity(item.id,valid)}/>:<small>{formatINR(billUnitPrice(item))}</small>}</div><div className="qty-control" aria-label={`${item.name}: ${t.quantity}`}><button type="button" aria-label={`${tr('Reduce quantity','मात्रा घटाएँ','Matra ghatayein')}: ${item.name}`} onClick={()=>setQuantity(item.id,item.quantity-1)}>-</button><QuantityInput name={item.name} value={item.quantity} stock={Number(item.stock)} onCommit={quantity=>setQuantity(item.id,quantity)}/><button type="button" aria-label={`${tr('Increase quantity','मात्रा बढ़ाएँ','Matra badhayein')}: ${item.name}`} onClick={()=>setQuantity(item.id,item.quantity+1)}>+</button></div><strong>{formatINR(billUnitPrice(item)*item.quantity)}</strong><button type="button" aria-label={`${t.remove}: ${item.name}`} className="cart-remove" onClick={()=>setCart(c=>c.filter(x=>x.id!==item.id))}>×</button></div>)}</div>
         {paymentOptions}
         <div className="bill-totals"><div><span>{t.taxable}</span><strong>{formatINR(estimated.base)}</strong></div><div><span>{t.discount}</span><strong>- {formatINR(estimated.discount)}</strong></div><div><span>{tr('Service charge','सेवा शुल्क','Service charge')}</span><strong>{formatINR(estimated.serviceCharge)}</strong></div><div><span>GST</span><strong>{formatINR(estimated.tax)}</strong></div><div className="bill-grand"><span>{t.total}</span><strong>{formatINR(estimated.total)}</strong></div></div>
         {printerOptions}
         <div className="billing-save-actions">
-          <button type="button" className="btn" style={{width:'100%'}} disabled={creating||cart.length===0} onClick={()=>void createBill(cart,false,false)}>{creating?t.creatingBill:(tr('Save only','केवल सेव करें','Sirf save karein'))}</button>
-          <button type="button" className="btn btn-primary" style={{width:'100%'}} disabled={creating||cart.length===0||!online||offlineLoaded} onClick={()=>void createBill(cart,false,true)}>{creating?t.creatingBill:(tr('Save & print','सेव और प्रिंट करें','Save aur print karein'))}</button>
+          <button type="button" className="btn" style={{width:'100%'}} disabled={creating||hasInvalidPrices||cart.length===0} onClick={()=>void createBill(cart,false,false)}>{creating?t.creatingBill:(tr('Save only','केवल सेव करें','Sirf save karein'))}</button>
+          <button type="button" className="btn btn-primary" style={{width:'100%'}} disabled={creating||hasInvalidPrices||cart.length===0||!online||offlineLoaded} onClick={()=>void createBill(cart,false,true)}>{creating?t.creatingBill:(tr('Save & print','सेव और प्रिंट करें','Save aur print karein'))}</button>
         </div>
         {(!online||offlineLoaded)&&<p className="billing-note">{tr('Web printing needs an online invoice. Save only keeps eligible offline bills queued safely.','वेब प्रिंटिंग के लिए ऑनलाइन बिल चाहिए। केवल सेव करें से योग्य ऑफलाइन बिल सुरक्षित बाकी रहते हैं।','Web printing ke liye online bill chahiye. Sirf save karein se eligible offline bills surakshit pending rehte hain.')}</p>}
       </section>

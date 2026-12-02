@@ -1,0 +1,11 @@
+.display { display: grid; gap: 4px; justify-items: start; }
+.edit { color: var(--primary, #2454ce); background: transparent; border: 0; padding: 5px 0; font: inherit; font-weight: 600; text-align: left; cursor: pointer; }
+.edit:hover { text-decoration: underline; }
+.edit:focus-visible { outline: 2px solid var(--primary, #2454ce); outline-offset: 3px; border-radius: 3px; }
+.saved { color: #167347; font-size: 12px; }
+.editor { width: 240px; max-width: 100%; display: grid; gap: 8px; }
+.editor label { font-size: 12px; font-weight: 700; }
+.editor input { min-height: 44px; width: 100%; }
+.actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.actions button { min-height: 42px; padding: 8px 12px; font-size: 13px; }
+.error { margin: 0; padding: 9px 10px; border-radius: 8px; color: #8a5500; background: #fff5e6; font-size: 12px; line-height: 1.5; }

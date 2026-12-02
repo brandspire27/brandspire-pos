@@ -2,7 +2,7 @@ import type { CurrentOrganization } from './pos';
 export type OfflineWorkspace = {
   version:1; uid:string; portal:'owner'|'staff'; savedAt:number;
   organization:CurrentOrganization; products:Record<string,unknown>[]; customers:Record<string,unknown>[];
-  policy:{allowStaffDiscount:boolean;staffDiscountLimit:number;defaultPayment:string;serviceCharges?:boolean};
+  policy:{allowStaffDiscount:boolean;staffDiscountLimit:number;defaultPayment:string;serviceCharges?:boolean;editableItemPrices?:boolean;editableProductPrices?:boolean};
 };
 const PREFIX='brandspire.offline-workspace:';
 export function offlineWorkspaceValid(row:OfflineWorkspace,uid:string,portal:string,now=Date.now()){

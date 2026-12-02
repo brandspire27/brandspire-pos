@@ -6,6 +6,9 @@ import { TursoService } from '../database/turso.service';
 
 const optionalText = z.string().trim().max(500).optional().nullable();
 const roundMoney = (value: number) => Math.round(value * 100) / 100;
+const editablePriceInput = z.number().finite().min(0).max(Number.MAX_SAFE_INTEGER / 100)
+  .refine(value => Math.abs(value * 100 - Math.round(value * 100)) < 0.000001, 'Use at most two decimal places for the price')
+  .transform(roundMoney);
 const serviceChargeInput = z.number().finite().min(0)
   .refine(value => Number.isSafeInteger(Math.round(value * 100)), 'Service charge is too large')
   .transform(roundMoney).default(0);
@@ -37,7 +40,7 @@ const invoiceInput = z.object({
     name: z.string().trim().min(1).max(160),
     phone: z.string().trim().min(1).max(30)
   }).optional(),
-  items: z.array(z.object({ productId: z.string().uuid(), quantity: z.number().positive(), expectedPrice: z.number().min(0).optional(), expectedTax: z.number().min(0).max(100).optional(), expectedInclusive: z.boolean().optional() })).min(1).max(500),
+  items: z.array(z.object({ productId: z.string().uuid(), quantity: z.number().finite().positive(), unitPrice: editablePriceInput.optional(), expectedPrice: z.number().min(0).optional(), expectedTax: z.number().min(0).max(100).optional(), expectedInclusive: z.boolean().optional() })).min(1).max(500),
   discountType: z.enum(['PERCENT', 'FLAT']).default('PERCENT'),
   discountValue: z.number().min(0).default(0),
   serviceCharge: serviceChargeInput,
@@ -238,6 +241,35 @@ export class PosService {
     return productId;
   }
 
+  async updateProductPrice(organizationId: string, userId: string, role: 'OWNER' | 'STAFF', productId: string, input: unknown) {
+    const parsed = z.object({
+      sellingPrice: editablePriceInput,
+      expectedPrice: z.number().finite().min(0),
+      operationId: z.string().uuid()
+    }).strict().safeParse(input);
+    if (!parsed.success) throw new BadRequestException(parsed.error.issues[0]?.message ?? 'Check the selling price');
+    const value = parsed.data;
+    return this.database.transaction(async (tx) => once(tx, organizationId, userId, 'updateProductPrice', productId, value, async () => {
+      const result = await tx.execute({
+        sql: 'SELECT selling_price FROM products WHERE id = ? AND organization_id = ? AND active = 1 AND deleted_at IS NULL',
+        args: [productId, organizationId]
+      });
+      if (!result.rows.length) throw new NotFoundException('Product not found');
+      const previousPrice = Number(result.rows[0].selling_price);
+      if (previousPrice !== value.expectedPrice) throw new ConflictException('This price changed on another device. Refresh the products and try again.');
+      await tx.execute({
+        sql: "UPDATE products SET selling_price = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND organization_id = ?",
+        args: [value.sellingPrice, productId, organizationId]
+      });
+      await tx.execute({
+        sql: 'INSERT INTO audit_logs(id,organization_id,actor_user_id,actor_role,action,entity_type,entity_id,request_id,summary) VALUES (?,?,?,?,?,?,?,?,?)',
+        args: [randomUUID(), organizationId, userId, role, 'PRODUCT_PRICE_UPDATED', 'PRODUCT', productId, value.operationId,
+          JSON.stringify({ previousPrice, sellingPrice: value.sellingPrice })]
+      });
+      return { id: productId, selling_price: value.sellingPrice };
+    }));
+  }
+
   async deleteProduct(organizationId: string, productId: string) {
     const result = await this.database.execute(
       `UPDATE products SET active = 0, deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
@@ -256,7 +288,9 @@ export class PosService {
       allowStaffDiscount: Number(settings.allow_staff_discount) === 1,
       staffDiscountLimit: Number(settings.staff_discount_limit ?? 0),
       defaultPayment: String(settings.default_payment_method ?? 'CASH'),
-      serviceCharges: hasServiceCharges
+      serviceCharges: hasServiceCharges,
+      editableItemPrices: true,
+      editableProductPrices: true
     };
   }
 
@@ -284,15 +318,23 @@ export class PosService {
     if (!parsed.success) throw new BadRequestException(parsed.error.issues[0]?.message ?? 'Invalid bill');
     const value = parsed.data;
     const clientId = value.clientInvoiceId ?? randomUUID();
-    const existing = await this.database.execute(
-      `SELECT id, invoice_number, grand_total, service_charge, service_charge_tax_rate FROM invoices WHERE organization_id = ? AND client_invoice_id = ? LIMIT 1`,
-      [organizationId, clientId]
-    );
-    if (existing.rows.length) {
+    const requestHash = createHash('sha256').update(JSON.stringify({ action: 'createInvoice', userId, role, ...value, clientInvoiceId: clientId })).digest('hex');
+    const findExistingInvoice = async () => {
+      const existing = await this.database.execute(
+        `SELECT i.id, i.invoice_number, i.grand_total, i.service_charge, i.service_charge_tax_rate, p.request_hash
+         FROM invoices i LEFT JOIN pos_operations p ON p.organization_id = i.organization_id AND p.operation_id = i.client_invoice_id
+         WHERE i.organization_id = ? AND i.client_invoice_id = ? LIMIT 1`,
+        [organizationId, clientId]
+      );
+      if (!existing.rows.length) return null;
       const row = existing.rows[0];
+      // Older invoices have no request hash; new invoices reject a retry with changed items or prices.
+      if (row.request_hash && row.request_hash !== requestHash) throw new ConflictException('This bill was already saved with different details. Open the saved bill or start a new bill.');
       return { invoice_id: row.id, invoice_number: row.invoice_number, grand_total: row.grand_total,
         service_charge: row.service_charge, service_charge_tax_rate: row.service_charge_tax_rate };
-    }
+    };
+    const existing = await findExistingInvoice();
+    if (existing) return existing;
     if (value.customerId && value.customerDetails) {
       throw new BadRequestException('Select a saved customer or enter new customer details, not both');
     }
@@ -353,11 +395,12 @@ export class PosService {
           (item.expectedInclusive !== undefined && item.expectedInclusive !== (Number(product.tax_inclusive) === 1))) {
         throw new BadRequestException(`Price or tax changed for ${String(product.name)}. Review the pending bill before syncing.`);
       }
-      const gross = Number(product.selling_price) * item.quantity;
+      const unitPrice = item.unitPrice ?? Number(product.selling_price);
+      const gross = unitPrice * item.quantity;
       const rate = Number(product.tax_rate) / 100;
       const taxable = Number(product.tax_inclusive) === 1 && rate > 0 ? gross / (1 + rate) : gross;
       const tax = Number(product.tax_inclusive) === 1 ? gross - taxable : taxable * rate;
-      return { item, product, gross, taxable, tax };
+      return { item, product, unitPrice, gross, taxable, tax };
     });
     const subtotal = lines.reduce((sum, line) => sum + line.taxable, 0);
     const discountAmount = value.discountType === 'PERCENT'
@@ -438,7 +481,7 @@ export class PosService {
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             args: [randomUUID(), organizationId, invoiceId, line.item.productId, String(line.product.name), line.product.sku == null ? null : String(line.product.sku),
               line.product.hsn_sac == null ? null : String(line.product.hsn_sac), String(line.product.unit ?? 'pcs'), line.item.quantity,
-              Number(line.product.selling_price), Number(line.product.tax_rate), Number(line.product.tax_inclusive) ? 1 : 0,
+              line.unitPrice, Number(line.product.tax_rate), Number(line.product.tax_inclusive) ? 1 : 0,
               lineTaxable, interstate ? 0 : tax / 2, interstate ? 0 : tax / 2, interstate ? tax : 0, lineTaxable + tax]
           });
           await tx.execute({
@@ -460,15 +503,15 @@ export class PosService {
             args: [amountDue, customerId, organizationId]
           });
         }
+        await tx.execute({
+          sql: 'INSERT INTO pos_operations(organization_id,operation_id,request_hash,response_json) VALUES (?,?,?,?)',
+          args: [organizationId, clientId, requestHash, JSON.stringify({ invoice_id: invoiceId, invoice_number: invoiceNumber,
+            grand_total: grandTotal, service_charge: serviceCharge, service_charge_tax_rate: serviceChargeTaxRate })]
+        });
       });
     } catch (error) {
-      const duplicate = await this.database.execute(
-        `SELECT id, invoice_number, grand_total, service_charge, service_charge_tax_rate FROM invoices WHERE organization_id = ? AND client_invoice_id = ? LIMIT 1`,
-        [organizationId, clientId]
-      );
-      const row = duplicate.rows[0];
-      if (row) return { invoice_id: row.id, invoice_number: row.invoice_number, grand_total: row.grand_total,
-        service_charge: row.service_charge, service_charge_tax_rate: row.service_charge_tax_rate };
+      const duplicate = await findExistingInvoice();
+      if (duplicate) return duplicate;
       throw error;
     }
     return { invoice_id: invoiceId, invoice_number: invoiceNumber, grand_total: grandTotal,
