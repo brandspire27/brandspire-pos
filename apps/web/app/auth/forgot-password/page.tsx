@@ -20,8 +20,13 @@ export default function ForgotPasswordPage() {
       await sendPasswordResetEmail(getFirebaseAuth(), email, { url: `${window.location.origin}/auth/reset-password` });
       setSent(true);
     } catch (reason) {
-      const message = reason instanceof Error ? reason.message : 'Could not send the password reset email.';
-      setError(message);
+      const code = typeof reason === 'object' && reason !== null && 'code' in reason ? reason.code : '';
+      // Match the successful response so this form never confirms account existence.
+      if (code === 'auth/user-not-found' || code === 'auth/user-disabled') setSent(true);
+      else if (code === 'auth/invalid-email') setError('Enter a valid email address and try again.');
+      else if (code === 'auth/network-request-failed') setError('Connection interrupted. Check your internet connection and try again.');
+      else if (code === 'auth/too-many-requests') setError('There have been too many requests. Wait a few minutes, then try again.');
+      else setError('We could not send a reset link right now. Please try again in a moment.');
     } finally {
       setLoading(false);
     }
@@ -36,11 +41,11 @@ export default function ForgotPasswordPage() {
           <p>Enter the email address for your account and we’ll send you a password reset link.</p>
         </div>
         {sent ? (
-          <div className="form-success">If an account exists for that email, a password reset link has been sent. Check your inbox and spam folder.</div>
+          <div className="form-success" role="status">If an account exists for that email, a password reset link has been sent. Check your inbox and spam folder.</div>
         ) : (
-          <form onSubmit={handleSubmit}>
+          <form onSubmit={handleSubmit} aria-busy={loading}>
             <div className="field"><label htmlFor="email">Email address</label><input autoFocus className="input" id="email" name="email" type="email" autoComplete="email" required /></div>
-            {error && <div className="form-error">{error}</div>}
+            {error && <div className="form-error" role="alert">{error}</div>}
             <div className="form-actions"><Link className="btn" href="/auth/login">Back to login</Link><button className="btn btn-primary" disabled={loading} type="submit">{loading ? 'Sending…' : 'Send reset link'}</button></div>
           </form>
         )}

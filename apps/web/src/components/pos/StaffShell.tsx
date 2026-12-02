@@ -10,6 +10,7 @@ import { clearWorkspaceCache } from '@/lib/pos';
 import { posText, type PosLanguage } from '@/lib/pos-i18n';
 import { PosLanguageProvider, uiText } from '@/lib/pos-language';
 import BrandspireAssist from '@/components/pos/BrandspireAssist';
+import WorkspaceLogo from './WorkspaceLogo';
 
 type Props = { businessName: string; language?: PosLanguage; children: ReactNode };
 
@@ -41,7 +42,7 @@ export default function StaffShell({ businessName, language = 'en', children }: 
     <PosLanguageProvider language={language}>
     <main className="staff-shell" lang={language==='hi'?'hi':language==='hinglish'?'hi-Latn':'en'}>
       <header className="staff-topbar no-print">
-        <div className="staff-topbar-left"><div className="brand-lockup"><span className="brand-mark" aria-hidden="true">BP</span><div className="brand-copy"><strong>Brandspire POS</strong><small>{t.staffWorkspace}</small></div></div><span className="staff-business-pill">{businessName}</span></div>
+        <div className="staff-topbar-left"><div className="brand-lockup"><WorkspaceLogo/><div className="brand-copy"><strong>Brandspire POS</strong><small>{t.staffWorkspace}</small></div></div><span className="staff-business-pill">{businessName}</span></div>
         <nav className="staff-nav" aria-label={uiText(language,'Staff navigation','कर्मचारी का नेविगेशन','Staff navigation')}>{links.map(([href,label]) => { const active=activeFor(href); return <Link key={href} title={label} aria-label={label} aria-current={active?'page':undefined} className={active ? 'active' : ''} href={href}><span className="nav-label">{label}</span></Link>; })}</nav>
         <div className="staff-topbar-right"><button className="btn" title={t.logout} aria-label={t.logout} onClick={logout}>{t.logout}</button></div>
       </header>

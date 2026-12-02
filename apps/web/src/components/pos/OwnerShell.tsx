@@ -12,6 +12,7 @@ import { PosLanguageProvider, uiText } from '@/lib/pos-language';
 import { phase8Text } from '@/lib/phase8-i18n';
 import { phase9Text } from '@/lib/phase9-i18n';
 import BrandspireAssist from '@/components/pos/BrandspireAssist';
+import WorkspaceLogo from './WorkspaceLogo';
 
 type Props = { businessName: string; language?: PosLanguage; children: ReactNode };
 type IconName = 'grid'|'receipt'|'users'|'box'|'inventory'|'file'|'wallet'|'reports'|'staff'|'settings';
@@ -82,7 +83,7 @@ export default function OwnerShell({ businessName, language = 'en', children }: 
       <div className="dashboard-grid pos-dashboard-grid">
         <aside className="sidebar pos-sidebar" aria-label={navigationLabel} data-menu-open={menuOpen}>
           <div>
-            <div className="brand-lockup"><span className="brand-mark" aria-hidden="true">BP</span><div className="brand-copy"><strong>Brandspire POS</strong><small>{t.ownerWorkspace}</small></div></div>
+            <div className="brand-lockup"><WorkspaceLogo/><div className="brand-copy"><strong>Brandspire POS</strong><small>{t.ownerWorkspace}</small></div></div>
             <button className="workspace-menu-button" type="button" aria-expanded={menuOpen} aria-controls="owner-sections" onClick={()=>setMenuOpen(value=>!value)}><span aria-hidden="true">{menuOpen?'×':'☰'}</span> {uiText(language, 'All sections', 'सभी सेक्शन', 'Saare sections')}</button>
             <div className="sidebar-business"><span className="business-dot" aria-hidden="true" />{businessName}</div>
             <nav id="owner-sections" aria-label={navigationLabel}>{links.map(([href,label,icon])=>{const active=isActive(pathname,href);return <Link key={href} title={label} aria-label={label} aria-current={active?'page':undefined} className={active?'active':''} href={href} onClick={()=>setMenuOpen(false)}><span className="nav-icon"><NavIcon name={icon}/></span><span className="nav-label">{label}</span></Link>})}</nav>

@@ -9,7 +9,7 @@ import PosAssist from '@/components/pos/PosAssist';
 import CheckoutCustomer, { type CustomerDetails } from '@/components/pos/CheckoutCustomer';
 import CameraBarcodeScanner from '@/components/pos/CameraBarcodeScanner';
 import { lookupBarcodeName } from '@/lib/barcode-lookup';
-import { connectSc03Printer, prepareSc03Printer, queueSc03Print } from '@/lib/sc03-printer';
+import { connectSc03Printer, prepareSc03Printer, queueSc03Print, supportsSc03Printing } from '@/lib/sc03-printer';
 import BillingQuickAdd from '@/components/pos/BillingQuickAdd';
 import { formatINR, getCurrentOrganization, isSubscriptionUsable, type CurrentOrganization } from '@/lib/pos';
 import { createInvoice, getBillingPolicy, listCustomers, listProducts } from '@/lib/pos-api';
@@ -17,19 +17,18 @@ import { posText } from '@/lib/pos-i18n';
 import { uiText } from '@/lib/pos-language';
 import { getFirebaseAuth } from '@/lib/firebase';
 import { clearRecovery, readRecovery, recoveryKey, saveRecovery, type BillingRecovery } from '@/lib/billing-recovery';
-import { readOfflineWorkspace,saveOfflineWorkspace,clearOfflineWorkspace,prepareOfflineShell } from '@/lib/offline-workspace';
+import { readOfflineWorkspace,clearOfflineWorkspace } from '@/lib/offline-workspace';
 import { pendingBills,queueBill } from '@/lib/offline-bill';
 import PendingOfflineBill from './PendingOfflineBill';
 import { mergeVoiceBill,voiceBillReview } from '@/lib/voice-bill-review';
 import QuantityInput from './QuantityInput';
-import SimpleBillingGuide from './SimpleBillingGuide';
 import { billingQuantity } from '@/lib/billing-quantity';
 
 type Product={id:string;name:string;sku:string|null;barcode:string|null;selling_price:number;tax_rate:number;tax_inclusive:boolean;stock:number;unit:string};
 type Customer={id:string;name:string;phone:string|null};
 type CartItem=Product&{quantity:number};
 type Props={portal:'owner'|'staff'};
-type BillingPolicy={allowStaffDiscount:boolean;staffDiscountLimit:number;defaultPayment:string};
+type BillingPolicy={allowStaffDiscount:boolean;staffDiscountLimit:number;defaultPayment:string;serviceCharges?:boolean};
 
 function mergeProducts(...lists:Product[][]){
   const byId=new Map<string,Product>();
@@ -37,29 +36,41 @@ function mergeProducts(...lists:Product[][]){
   return [...byId.values()];
 }
 
+function productMatchRank(product:Product,search:string){
+  const [name,sku,barcode]=[product.name,product.sku,product.barcode].map(value=>String(value??'').toLowerCase());
+  if(sku===search||barcode===search)return 0;
+  if(name===search)return 1;
+  if(name.startsWith(search)||sku.startsWith(search)||barcode.startsWith(search))return 2;
+  return name.includes(search)||sku.includes(search)||barcode.includes(search)?3:-1;
+}
+
 export default function BillingWorkspace({portal}:Props){
   const router=useRouter();
-  const [simpleMode,setSimpleMode]=useState(false);
+  const [billingMode,setBillingMode]=useState<'manual'|'ai'>('manual');
+  const [aiOpened,setAiOpened]=useState(false);
+  const [assistantBusy,setAssistantBusy]=useState(false);
   const [online,setOnline]=useState(true);
   const [offlineLoaded,setOfflineLoaded]=useState(false);
   const [offlineNotice,setOfflineNotice]=useState('');
-  const [preparingOffline,setPreparingOffline]=useState(false);
   useEffect(()=>{const refresh=()=>setOnline(navigator.onLine);refresh();window.addEventListener('online',refresh);window.addEventListener('offline',refresh);return()=>{window.removeEventListener('online',refresh);window.removeEventListener('offline',refresh);};},[]);
   const[org,setOrg]=useState<CurrentOrganization|null>(null);
   const language=org?.preferredLanguage??'en';
   const tr=(en:string,hi:string,hinglish:string)=>uiText(language,en,hi,hinglish);
   const[products,setProducts]=useState<Product[]>([]);
-  const[remoteProducts,setRemoteProducts]=useState<Product[]>([]);
+  const[remoteSearch,setRemoteSearch]=useState<{query:string;products:Product[];failed?:boolean}|null>(null);
   const[customers,setCustomers]=useState<Customer[]>([]);
   const[cart,setCart]=useState<CartItem[]>([]);
   const[query,setQuery]=useState('');
+  const productSearch=useRef<HTMLInputElement>(null);
   const[customerId,setCustomerId]=useState('');
   const [customerDetails,setCustomerDetails]=useState<CustomerDetails>({name:'',phone:''});
   const updateCustomerDetails=useCallback((value:CustomerDetails)=>{
     setCustomerDetails(value);
     if(value.name.trim()||value.phone.trim())setCustomerId('');
   },[]);
-  const [printTarget,setPrintTarget]=useState<'sc03'|'system'>('sc03');
+  const [selectedPrinter,setPrintTarget]=useState<'sc03'|'system'>('sc03');
+  const [bluetoothPrinting,setBluetoothPrinting]=useState(false);
+  const printTarget=bluetoothPrinting?selectedPrinter:'system';
   const [barcodeDraft,setBarcodeDraft]=useState<{barcode:string;name:string;nonce:number}>();
   const [scanNotice,setScanNotice]=useState('');
   const scanBusy=useRef(false);
@@ -67,6 +78,9 @@ export default function BillingWorkspace({portal}:Props){
   const renderedGeneration=draftGeneration.current;
   const[discountType,setDiscountType]=useState<'PERCENT'|'FLAT'>('PERCENT');
   const[discountValue,setDiscountValue]=useState('0');
+  const [serviceCharge,setServiceCharge]=useState('0');
+  const [serviceChargeTaxRate,setServiceChargeTaxRate]=useState('0');
+  const [quickAddBusy,setQuickAddBusy]=useState(false);
   const[paymentMethod,setPaymentMethod]=useState('CASH');
   const[amountPaid,setAmountPaid]=useState('');
   const[policy,setPolicy]=useState<BillingPolicy>({allowStaffDiscount:false,staffDiscountLimit:0,defaultPayment:'CASH'});
@@ -74,7 +88,6 @@ export default function BillingWorkspace({portal}:Props){
   const pendingInvoice=useRef<{fingerprint:string;id:string}|null>(null);
   const submitting=useRef(false);
   const workspaceUid=useRef<string|null>(null);
-  const[catalogBusy,setCatalogBusy]=useState(false);
   const[error,setError]=useState('');
   const[printerNotice,setPrinterNotice]=useState('');
   const[success,setSuccess]=useState<{id:string;invoiceNumber:string;total:number}|null>(null);
@@ -83,13 +96,16 @@ export default function BillingWorkspace({portal}:Props){
   const [storageError,setStorageError]=useState('');
   const recoveryStorageKey=useRef<string|null>(null);
   useEffect(()=>{
+    const supported=supportsSc03Printing();
+    setBluetoothPrinting(supported);
+    if(!supported)return;
     let active=true;
     void prepareSc03Printer().catch(reason=>{
       if(active)setPrinterNotice(reason instanceof Error?reason.message:tr('Saved printer could not be restored. Select it once using Bluetooth.','सेव किया प्रिंटर वापस नहीं जुड़ा। Bluetooth से एक बार चुनें।','Saved printer restore nahi ho saka. Bluetooth se ek baar chunein.'));
     });
     return()=>{active=false;};
   },[language]);
-  const snapshot=():BillingRecovery=>({version:1,savedAt:Date.now(),cart,customerId,customerDetails,discountType,discountValue,paymentMethod,amountPaid,pendingInvoice:pendingInvoice.current});
+  const snapshot=():BillingRecovery=>({version:1,savedAt:Date.now(),cart,customerId,customerDetails,discountType,discountValue,serviceCharge,serviceChargeTaxRate,paymentMethod,amountPaid,pendingInvoice:pendingInvoice.current});
   useEffect(()=>{
     if(!org)return;
     const uid=getFirebaseAuth().currentUser?.uid;
@@ -106,30 +122,45 @@ export default function BillingWorkspace({portal}:Props){
     if(!recoveryReady||!recoveryStorageKey.current)return;
     try{saveRecovery(recoveryStorageKey.current,snapshot());setStorageError('');}
     catch{setStorageError(tr("Draft could not be saved on this device. Do not close this page.","अधूरा बिल डिवाइस पर सेव नहीं हुआ। यह पेज बंद न करें।","Adhoora bill device par save nahi hua. Yeh page band na karein."));}
-  },[cart,customerId,customerDetails,discountType,discountValue,paymentMethod,amountPaid,recoveryReady]);
+  },[cart,customerId,customerDetails,discountType,discountValue,serviceCharge,serviceChargeTaxRate,paymentMethod,amountPaid,recoveryReady]);
   function restoreDraft(){
     if(!recovery)return;
     draftGeneration.current++;
-    setCart(recovery.cart as CartItem[]);setCustomerId(recovery.customerId);setCustomerDetails(recovery.customerDetails??{name:'',phone:''});setDiscountType(recovery.discountType);setDiscountValue(recovery.discountValue);setPaymentMethod(recovery.paymentMethod);setAmountPaid(recovery.amountPaid);pendingInvoice.current=recovery.pendingInvoice;
+    setCart(recovery.cart as CartItem[]);setCustomerId(recovery.customerId);setCustomerDetails(recovery.customerDetails??{name:'',phone:''});setDiscountType(recovery.discountType);setDiscountValue(recovery.discountValue);setServiceCharge(recovery.serviceCharge??'0');setServiceChargeTaxRate(recovery.serviceChargeTaxRate??'0');setPaymentMethod(recovery.paymentMethod);setAmountPaid(recovery.amountPaid);pendingInvoice.current=recovery.pendingInvoice;
     setRecovery(null);setRecoveryReady(true);
   }
 
   useEffect(()=>{
     async function load(){
       try {
-      const auth=getFirebaseAuth();await auth.authStateReady();workspaceUid.current=auth.currentUser?.uid??null;
+      const auth=getFirebaseAuth();await auth.authStateReady();
+      const uid=auth.currentUser?.uid;
+      workspaceUid.current=uid??null;
       if(!navigator.onLine){
-        const saved=auth.currentUser?readOfflineWorkspace(auth.currentUser.uid,portal):null;
-        if(!saved)throw new Error('Offline billing is not prepared, has expired, or belongs to another login. Connect to the internet and open billing first.');
+        const saved=uid?readOfflineWorkspace(uid,portal):null;
+        if(!saved)throw new Error('Offline billing is not ready for this login. Reconnect and open Offline billing setup on your Dashboard.');
         setOrg(saved.organization);setProducts(saved.products as unknown as Product[]);setCustomers(saved.customers as unknown as Customer[]);setPolicy(saved.policy);setPaymentMethod('CASH');setOfflineLoaded(true);
         setOfflineNotice(`${uiText(saved.organization.preferredLanguage,'Offline catalog','ऑफलाइन सूची','Offline list')}: ${new Date(saved.savedAt).toLocaleString()}. ${uiText(saved.organization.preferredLanguage,'Only saved products and customers are available.','केवल सेव किए प्रोडक्ट और ग्राहक उपलब्ध हैं।','Sirf save kiye products aur customers available hain.')}`);return;
       }
-      if(auth.currentUser)clearOfflineWorkspace(auth.currentUser.uid);
       const current=await getCurrentOrganization();
-      if(!current)return router.replace('/auth/login');
       const expected=portal==='owner'?'OWNER':'STAFF';
-      if(current.role!==expected)return router.replace(current.role==='OWNER'?'/owner/billing':'/staff/billing');
-      if(!isSubscriptionUsable(current.subscriptionStatus,current.endsAt))return router.replace(current.role==='OWNER'?'/owner':'/staff');
+      if(!current){
+        if(uid)clearOfflineWorkspace(uid);
+        return router.replace('/auth/login');
+      }
+      if(current.role!==expected){
+        if(uid)clearOfflineWorkspace(uid,portal);
+        return router.replace(current.role==='OWNER'?'/owner/billing':'/staff/billing');
+      }
+      if(!isSubscriptionUsable(current.subscriptionStatus,current.endsAt)){
+        if(uid)clearOfflineWorkspace(uid);
+        return router.replace(current.role==='OWNER'?'/owner':'/staff');
+      }
+      if(uid){
+        const prepared=readOfflineWorkspace(uid,portal);
+        if(prepared&&prepared.organization.organizationId!==current.organizationId)clearOfflineWorkspace(uid,portal);
+        clearOfflineWorkspace(uid,portal==='owner'?'staff':'owner');
+      }
       setOrg(current);
       try {
         const [productResult, customerResult, settingsResult] = await Promise.all([
@@ -149,48 +180,41 @@ export default function BillingWorkspace({portal}:Props){
     load();
   },[portal,router]);
 
-  async function prepareOffline(){
-    setPreparingOffline(true);setOfflineNotice('');
-    try{
-      const current=await getCurrentOrganization();const uid=getFirebaseAuth().currentUser?.uid;
-      if(!current||!uid||current.organizationId!==org?.organizationId||current.role!==(portal==='owner'?'OWNER':'STAFF')||!isSubscriptionUsable(current.subscriptionStatus,current.endsAt))throw new Error(tr("Reload and verify your shop access first.","पहले पेज दोबारा खोलकर दुकान का एक्सेस जाँचें।","Pehle page dobara kholkar dukaan ka access check karein."));
-      if(cart.length||recovery)throw new Error(tr("Finish or restore the current draft before preparing offline billing.","ऑफलाइन बिलिंग तैयार करने से पहले मौजूदा बिल पूरा करें या वापस खोलें।","Offline billing taiyar karne se pehle abhi ka bill poora karein ya wapas kholein."));
-      const [catalog,people,settings]=await Promise.all([listProducts('',true,500),listCustomers('',true,500),getBillingPolicy()]);
-      await prepareOfflineShell(portal);
-      if(getFirebaseAuth().currentUser?.uid!==uid)throw new Error(tr("Login changed during preparation. Reload and retry.","तैयारी के दौरान लॉगिन बदल गया। पेज दोबारा खोलकर कोशिश करें।","Taiyari ke dauran login badal gaya. Page dobara kholkar koshish karein."));
-      saveOfflineWorkspace({version:1,uid,portal,savedAt:Date.now(),organization:current,products:catalog.data,customers:people.data,policy:settings.data});
-      setProducts(catalog.data as unknown as Product[]);setCustomers(people.data as unknown as Customer[]);setPolicy(settings.data);
-      setOfflineNotice(`${tr('Offline reopening ready for up to 24 hours','24 घंटे तक ऑफलाइन दोबारा खोलने की तैयारी पूरी','24 ghante tak offline dobara kholne ki taiyari poori')}: ${catalog.data.length} ${posText(language).products}, ${people.data.length} ${posText(language).customers}. ${tr('Bookmark this page. Prepare again after stock changes.','इस पेज को बुकमार्क करें। स्टॉक बदलने के बाद दोबारा तैयार करें।','Is page ko bookmark karein. Stock badalne ke baad dobara taiyar karein.')}`);
-    }catch(reason){setOfflineNotice(reason instanceof Error?reason.message:tr("Offline preparation failed.","ऑफलाइन तैयारी पूरी नहीं हुई।","Offline taiyari poori nahi hui."));}
-    finally{setPreparingOffline(false);}
-  }
+  const searchText=query.trim();
+  const searchOnline=!!org&&online&&!offlineLoaded&&!!searchText;
+  const remoteMatches=searchOnline&&remoteSearch?.query===searchText?remoteSearch:null;
+  const catalogBusy=searchOnline&&!remoteMatches;
 
-  // Keep initial render light, but search the full tenant catalog when local results are not enough.
   useEffect(()=>{
-    const text=query.trim();
-    if(!org||!online||offlineLoaded||text.length<2){setRemoteProducts([]);setCatalogBusy(false);return;}
+    if(!searchOnline)return;
     let active=true;
     const timer=window.setTimeout(async()=>{
-      setCatalogBusy(true);
       try {
-        const result = await listProducts(text, true, 50);
-        if(!active)return;
-        setRemoteProducts(result.data as unknown as Product[]);
+        const result=await listProducts(searchText,true,50);
+        if(active)setRemoteSearch({query:searchText,products:result.data as unknown as Product[]});
       } catch {
-        if(active)setRemoteProducts([]);
-      } finally {
-        if(active)setCatalogBusy(false);
+        if(active)setRemoteSearch({query:searchText,products:[],failed:true});
       }
     },240);
     return()=>{active=false;window.clearTimeout(timer);};
-  },[query,org,online,offlineLoaded]);
+  },[searchText,searchOnline]);
 
   const filteredProducts=useMemo(()=>{
-    const text=query.trim().toLowerCase();
-    if(!text)return products.slice(0,30);
-    const local=products.filter(p=>[p.name,p.sku,p.barcode].some(v=>String(v??'').toLowerCase().includes(text)));
-    return mergeProducts(local,remoteProducts).slice(0,50);
-  },[products,remoteProducts,query]);
+    if(!searchText)return [];
+    const search=searchText.toLowerCase();
+    return mergeProducts(products,remoteMatches?.products??[])
+      .map(product=>({product,rank:productMatchRank(product,search)}))
+      .filter(match=>match.rank>=0)
+      .sort((a,b)=>a.rank-b.rank||a.product.name.localeCompare(b.product.name,undefined,{numeric:true}))
+      .slice(0,50)
+      .map(match=>match.product);
+  },[products,remoteMatches,searchText]);
+
+  function changeProductQuery(value:string){
+    if(value.trim()!==searchText)setRemoteSearch(null);
+    setQuery(value);
+    setScanNotice('');
+  }
 
   const effectiveDiscount=portal==='staff'?(policy.allowStaffDiscount?Math.min(Number(discountValue||0),policy.staffDiscountLimit):0):Number(discountValue||0);
   const effectiveType=portal==='staff'?'PERCENT':discountType;
@@ -202,19 +226,19 @@ export default function BillingWorkspace({portal}:Props){
     }
     const rawDiscount=effectiveType==='PERCENT'?base*Math.min(Math.max(effectiveDiscount,0),100)/100:Math.min(Math.max(effectiveDiscount,0),base);
     const ratio=base>0?(base-rawDiscount)/base:1;
-    return{base,discount:rawDiscount,tax:tax*ratio,total:(base-rawDiscount)+tax*ratio};
-  },[cart,effectiveDiscount,effectiveType]);
+    const charge=Math.round(Number(serviceCharge||0)*100)/100, chargeTax=charge*Number(serviceChargeTaxRate||0)/100;
+    return{base,discount:rawDiscount,serviceCharge:charge,tax:tax*ratio+chargeTax,total:(base-rawDiscount)+tax*ratio+charge+chargeTax};
+  },[cart,effectiveDiscount,effectiveType,serviceCharge,serviceChargeTaxRate]);
 
   function addProduct(product:Product){
-    if(submitting.current)return;
+    if(submitting.current||Number(product.stock)<=0)return;
     setSuccess(null);
     setCart(current=>{
       const existing=current.find(item=>item.id===product.id);
       if(existing)return current.map(item=>item.id===product.id?{...item,quantity:Math.min(item.quantity+1,Number(product.stock))}:item);
-      if(Number(product.stock)<=0)return current;
       return[...current,{...product,quantity:Math.min(1,Number(product.stock))}];
     });
-    setQuery('');setRemoteProducts([]);
+    setQuery('');setRemoteSearch(null);
   }
 
   function setQuantity(productId:string,quantity:number){
@@ -232,7 +256,7 @@ export default function BillingWorkspace({portal}:Props){
     const generation=draftGeneration.current;
     scanBusy.current=true;setScanNotice(tr('Searching barcode…','बारकोड खोज रहे हैं…','Barcode dhoondh rahe hain…'));setError('');
     try{
-      let exact=mergeProducts(products,remoteProducts).find(p=>p.barcode===code||p.sku===code);
+      let exact=mergeProducts(products,remoteMatches?.products??[]).find(p=>p.barcode===code||p.sku===code);
       if(!exact&&online&&!offlineLoaded){
         const result=await listProducts(code,true,50);
         exact=(result.data as unknown as Product[]).find(p=>p.barcode===code||p.sku===code);
@@ -248,35 +272,33 @@ export default function BillingWorkspace({portal}:Props){
       try{const found=await lookupBarcodeName(code);if(found){name=found.name;source=found.source;}}catch{/* Manual name entry remains available. */}
       if(generation!==draftGeneration.current)return;
       setBarcodeDraft({barcode:code,name,nonce:Date.now()});
-      setScanNotice(name?`${tr('Suggested name','सुझाया गया नाम','Sujhaya gaya naam')} (${source}): ${name}. ${tr('Check the name, price, GST and stock in New product.','नया प्रोडक्ट में नाम, कीमत, GST और स्टॉक जाँचें।','Naya product mein naam, price, GST aur stock check karein.')}`:tr("Barcode captured. No online name found; enter the name, price and stock in New product.","बारकोड मिल गया। ऑनलाइन नाम नहीं मिला; नया प्रोडक्ट में नाम, कीमत और स्टॉक भरें।","Barcode mil gaya. Online naam nahi mila; Naya product mein naam, price aur stock bharein."));
+      setScanNotice(name?`${tr('Suggested name','सुझाया गया नाम','Sujhaya gaya naam')} (${source}): ${name}.`:tr('Barcode captured. No online product name found.','बारकोड मिला, लेकिन ऑनलाइन प्रोडक्ट नाम नहीं मिला।','Barcode mil gaya, lekin online product name nahi mila.'));
     }catch(reason){setError(reason instanceof Error?reason.message:tr("Could not search the shop catalog. Try again before adding a new product.","दुकान की सूची नहीं खोज सके। नया प्रोडक्ट जोड़ने से पहले दोबारा कोशिश करें।","Dukaan ki list nahi khoj sake. Naya product jodne se pehle dobara koshish karein."));}
     finally{scanBusy.current=false;}
   }
 
   async function handleSearchKeyDown(event:KeyboardEvent<HTMLInputElement>){
-    if(event.key!=='Enter')return;
+    if(event.key!=='Enter'||event.nativeEvent.isComposing||submitting.current)return;
     event.preventDefault();
-    const raw=query.trim();
+    const raw=searchText;
     if(!raw)return;
     if(/^\d{8,14}$/.test(raw)){await scannedBarcode(raw);return;}
     const lowered=raw.toLowerCase();
-    const exact=mergeProducts(products,remoteProducts).find(p=>String(p.barcode??'').toLowerCase()===lowered||String(p.sku??'').toLowerCase()===lowered);
+    const exact=filteredProducts.find(p=>productMatchRank(p,lowered)===0);
     if(exact){addProduct(exact);return;}
-    if(filteredProducts.length===1){addProduct(filteredProducts[0]);return;}
-    if(!org||!online||offlineLoaded){setError(tr("This product is not in the saved offline catalog.","यह प्रोडक्ट सेव की गई ऑफलाइन सूची में नहीं है।","Yeh product save ki gayi offline list mein nahi hai."));return;}
-    setCatalogBusy(true);
+    if(!catalogBusy){
+      if(filteredProducts.length===1&&!remoteMatches?.failed)addProduct(filteredProducts[0]);
+      return;
+    }
     const generation=draftGeneration.current;
     try {
       const result=await listProducts(raw,true,30);
-      if(generation!==draftGeneration.current)return;
-      const found=(result.data as unknown as Product[]).find(product=>
-        String(product.barcode??'').toLowerCase()===lowered||String(product.sku??'').toLowerCase()===lowered
-      );
+      if(generation!==draftGeneration.current||productSearch.current?.value.trim()!==raw)return;
+      const found=(result.data as unknown as Product[]).find(product=>productMatchRank(product,lowered)===0);
       if(found){setProducts(current=>mergeProducts(current,[found]));addProduct(found);}
     } catch (reason) {
-      setError(reason instanceof Error?reason.message:tr("Could not search products.","प्रोडक्ट नहीं खोज सके।","Products nahi khoj sake."));
-    } finally {
-      setCatalogBusy(false);
+      if(generation===draftGeneration.current&&productSearch.current?.value.trim()===raw)
+        setError(reason instanceof Error?reason.message:tr("Could not search products.","प्रोडक्ट नहीं खोज सके।","Products nahi khoj sake."));
     }
   }
 
@@ -288,13 +310,22 @@ export default function BillingWorkspace({portal}:Props){
     setCreating(true);setError('');setSuccess(null);
     const paid=amountPaid===''?null:Number(amountPaid);
     try {
+      if(!Number.isFinite(Number(serviceCharge))||Number(serviceCharge)<0||!Number.isFinite(Number(serviceChargeTaxRate))||Number(serviceChargeTaxRate)<0||Number(serviceChargeTaxRate)>100)throw new Error(tr('Enter a valid service charge and GST rate.','सही सेवा शुल्क और GST दर भरें।','Sahi service charge aur GST rate bharein.'));
+      if(Number(serviceCharge)>0&&!policy.serviceCharges)throw new Error(tr('Service charges are not available yet. Reconnect and refresh.','सेवा शुल्क अभी उपलब्ध नहीं है। इंटरनेट जोड़कर रिफ्रेश करें।','Service charges abhi available nahi hain. Internet jodkar refresh karein.'));
       if(!workspaceUid.current||getFirebaseAuth().currentUser?.uid!==workspaceUid.current)throw new Error(tr("Your login changed. Reload before billing.","आपका लॉगिन बदल गया। बिल बनाने से पहले पेज दोबारा खोलें।","Aapka login badal gaya. Bill banane se pehle page dobara kholein."));
       const customerName=customerDetails.name.trim();
       const customerPhone=customerDetails.phone.replace(/[\s().-]/g,'');
       if(Boolean(customerName)!==Boolean(customerPhone))throw new Error(tr("Enter both the customer name and mobile number, or leave both blank for Walk-in.","ग्राहक का नाम और मोबाइल नंबर दोनों भरें, या Walk-in के लिए दोनों खाली छोड़ें।","Customer ka naam aur mobile number dono bharein, ya Walk-in ke liye dono khaali chhodein."));
       if(customerPhone&&!/^\+?\d{7,15}$/.test(customerPhone))throw new Error(tr("Check the mobile number: use 7–15 digits.","मोबाइल नंबर जाँचें: 7–15 अंक लिखें।","Mobile number check karein: 7–15 ank likhein."));
-      let invoiceCustomerId=customerId||null;
-      let invoiceCustomerDetails=customerName?{name:customerName,phone:customerPhone}:undefined;
+      // Open the Bluetooth chooser from the click, before a customer lookup or save can consume activation.
+      const printerReady = printAfterSave && printTarget === 'sc03' && navigator.onLine && !offlineLoaded
+        ? (async () => {
+            try { await connectSc03Printer(); setPrinterNotice(''); return true; }
+            catch { return false; }
+          })()
+        : undefined;
+      const invoiceCustomerDetails=customerName?{name:customerName,phone:customerPhone}:undefined;
+      const invoiceCustomerId=invoiceCustomerDetails?null:customerId||null;
       if(customerName){
         if(!online||offlineLoaded)throw new Error(tr("Reconnect to save a new customer. Offline bills can use a saved customer or Walk-in.","नया ग्राहक सेव करने के लिए इंटरनेट जोड़ें। ऑफलाइन बिल में सेव ग्राहक या Walk-in चुनें।","Naya customer save karne ke liye internet jodein. Offline bill mein saved customer ya Walk-in chunein."));
         const comparablePhone=(value:string|null)=>String(value??'').replace(/[\s().+-]/g,'');
@@ -311,8 +342,8 @@ export default function BillingWorkspace({portal}:Props){
             setCustomerId(match.id);setCustomerDetails({name:'',phone:''});
             throw new Error(tr(`This mobile number is already saved as ${match.name}. It has been selected; review the bill and save again.`,`यह मोबाइल नंबर ${match.name} के नाम से सेव है। उसे चुन लिया है; बिल जाँचकर फिर सेव करें।`,`Yeh mobile number ${match.name} ke naam se saved hai. Use select kar liya hai; bill check karke phir save karein.`));
           }
-          invoiceCustomerId=match.id;
-          invoiceCustomerDetails=undefined;
+          // Keep the original typed details on retries. The API resolves an existing
+          // customer, and this keeps the bill ID stable if a previous response was lost.
         }
       }
       const input={
@@ -321,6 +352,7 @@ export default function BillingWorkspace({portal}:Props){
         items:items.map(item=>({productId:item.id,quantity:item.quantity,expectedPrice:Number(item.selling_price),expectedTax:Number(item.tax_rate),expectedInclusive:Boolean(item.tax_inclusive)})),
         discountType:effectiveType,
         discountValue:effectiveDiscount,
+        ...(Number(serviceCharge||0)>0?{serviceCharge:Math.round(Number(serviceCharge)*100)/100,serviceChargeTaxRate:Number(serviceChargeTaxRate||0)}:{}),
         paymentMethod,
         amountPaid:paid
       };
@@ -336,19 +368,20 @@ export default function BillingWorkspace({portal}:Props){
         if(!['CASH','CREDIT'].includes(paymentMethod))throw new Error(tr("Offline saving supports cash or credit only. Online payments need a connection.","ऑफलाइन केवल नकद या उधार सेव कर सकते हैं। ऑनलाइन भुगतान के लिए इंटरनेट चाहिए।","Offline sirf cash ya udhaar save kar sakte hain. Online payment ke liye internet chahiye."));
         if(items.some(item=>item.quantity>Number(item.stock)))throw new Error(tr("Insufficient cached stock.","सेव की गई सूची में पर्याप्त स्टॉक नहीं है।","Save ki gayi list mein kaafi stock nahi hai."));
         await queueBill({key:offlineKey,id:pendingInvoice.current.id,createdAt:Date.now(),lines:items.map(item=>({name:item.name,quantity:item.quantity})),input:{...input,clientInvoiceId:pendingInvoice.current.id,items:items.map(item=>({productId:item.id,quantity:item.quantity,expectedPrice:Number(item.selling_price),expectedTax:Number(item.tax_rate),expectedInclusive:item.tax_inclusive}))}},Object.fromEntries(items.map(item=>[item.id,Number(item.stock)])));
-        clearRecovery(offlineKey);pendingInvoice.current=null;setCart([]);setCustomerId('');setCustomerDetails({name:'',phone:''});setDiscountValue('0');setAmountPaid('');
+        if(!fromAssistant)setAiOpened(false);
+        clearRecovery(offlineKey);pendingInvoice.current=null;setCart([]);setCustomerId('');setCustomerDetails({name:'',phone:''});setDiscountValue('0');setServiceCharge('0');setServiceChargeTaxRate('0');setAmountPaid('');
         setError(tr("Bill is safe on this device. Confirmation is pending; sync when internet returns.","बिल इस डिवाइस पर सुरक्षित है। अभी पुष्टि बाकी है; इंटरनेट आने पर सिंक करें।","Bill is device par surakshit hai. Abhi confirmation baaki hai; internet aane par sync karein."));
         return;
       }
-      if(printAfterSave&&printTarget==='sc03'){await connectSc03Printer();setPrinterNotice('');}
       if((await pendingBills(offlineKey)).length)throw new Error(tr("Sync pending device bills before creating an online bill so stock stays correct.","स्टॉक सही रखने के लिए ऑनलाइन बिल बनाने से पहले डिवाइस के बाकी बिल सिंक करें।","Stock sahi rakhne ke liye online bill banane se pehle device ke baaki bills sync karein."));
       const uid=getFirebaseAuth().currentUser?.uid;if(uid)clearOfflineWorkspace(uid);
       const response=await createInvoice({...input,clientInvoiceId:pendingInvoice.current.id});
       try{clearRecovery(recoveryStorageKey.current);}catch{setStorageError(tr("Bill saved, but the local recovery copy could not be cleared. Retry will use the same invoice ID.","बिल सेव हो गया, लेकिन डिवाइस की रिकवरी कॉपी नहीं हट सकी। दोबारा कोशिश में वही बिल आईडी उपयोग होगी।","Bill save ho gaya, lekin device ki recovery copy nahi hat saki. Dobara koshish mein wahi bill ID use hogi."));}
       pendingInvoice.current=null;
       const result=response.data;
+      if(!fromAssistant)setAiOpened(false);
       setSuccess({id:result.invoice_id,invoiceNumber:result.invoice_number,total:Number(result.grand_total??estimated.total)});
-      setCart([]);setCustomerId('');setCustomerDetails({name:'',phone:''});setDiscountValue('0');setAmountPaid('');
+      setCart([]);setCustomerId('');setCustomerDetails({name:'',phone:''});setDiscountValue('0');setServiceCharge('0');setServiceChargeTaxRate('0');setAmountPaid('');
       try {
         const refreshed=await listProducts('',true,250);
         setProducts(refreshed.data as unknown as Product[]);
@@ -357,10 +390,18 @@ export default function BillingWorkspace({portal}:Props){
         // Invoice already exists; a cancelled or failed print must never create another sale.
         let printQuery='autoprint=1';
         if(printTarget==='sc03'){
+          if (!printerReady || !(await printerReady)) {
+            setError(tr('Bill saved. The printer could not connect. Open View Receipt to retry printing.', 'बिल सेव है। प्रिंटर से कनेक्शन नहीं हुआ। दोबारा प्रिंट के लिए रसीद खोलें।', 'Bill save hai. Printer connect nahi hua. Dobara print ke liye receipt kholein.'));
+            return;
+          }
           try{printQuery=`autoprint=sc03&print_token=${encodeURIComponent(queueSc03Print(result.invoice_id))}`;}
           catch{setError(tr("Bill saved. Automatic print could not be prepared. Open View Receipt and tap Print SC03 once.","बिल सेव हो गया। अपने आप प्रिंट नहीं हो सका। रसीद देखें खोलकर SC03 प्रिंट एक बार दबाएँ।","Bill save ho gaya. Auto print nahi ho saka. Receipt dekhein kholkar Print SC03 ek baar dabayein."));return;}
         }
-        router.push(`${portal==='owner'?'/owner':'/staff'}/invoice?id=${encodeURIComponent(result.invoice_id)}&${printQuery}`);
+        try {
+          router.push(`${portal==='owner'?'/owner':'/staff'}/invoice?id=${encodeURIComponent(result.invoice_id)}&${printQuery}`);
+        } catch {
+          setError(tr('Bill saved. Open View Receipt to print it.', 'बिल सेव है। प्रिंट करने के लिए रसीद खोलें।', 'Bill save hai. Print karne ke liye receipt kholein.'));
+        }
       }
     } catch (reason) {
       setError(reason instanceof Error?reason.message:tr("Bill could not be created. Please check stock/network and retry.","बिल नहीं बन सका। स्टॉक और इंटरनेट जाँचकर दोबारा कोशिश करें।","Bill nahi ban saka. Stock aur internet check karke dobara koshish karein."));
@@ -377,53 +418,122 @@ export default function BillingWorkspace({portal}:Props){
   const t=posText(org.preferredLanguage);
   const searchStatus=org.preferredLanguage==='hi'?'पूरे कैटलॉग में खोज रहे हैं…':org.preferredLanguage==='hinglish'?'Poore catalog mein search ho raha hai…':'Searching the full catalog…';
 
-  return <Shell businessName={org.organizationName} language={org.preferredLanguage}>
-    <fieldset disabled={creating} style={{border:0,padding:0,margin:0,minWidth:0}}><div className={simpleMode?'simple-billing-mode':''}>
-    <div className="simple-mode-switch"><button type="button" className="btn" aria-pressed={simpleMode} onClick={()=>setSimpleMode(value=>!value)}>{simpleMode?tr('Simple mode: on — switch to Standard','आसान मोड चालू — सामान्य मोड खोलें','Aasaan mode chalu — Standard mode kholein'):tr('Use Simple mode','आसान मोड खोलें','Aasaan mode kholein')}</button></div>
-    {simpleMode&&<SimpleBillingGuide hindi={org.preferredLanguage!=='en'} offline={!online||offlineLoaded} review={[
-      ...cart.map(item=>`${item.name}: ${item.quantity} ${item.unit}`),
-      `${tr('Estimated total','अनुमानित कुल','Andazee total')}: ${formatINR(estimated.total)}`,
-      `${t.customer}: ${customerDetails.name.trim()||customers.find(c=>c.id===customerId)?.name||t.walkInCustomer}`,
-      `${t.payment}: ${paymentMethod}`,
-      `${tr('Amount received','मिली रकम','Mili rakam')}: ${amountPaid|| (paymentMethod==='CREDIT'?'0':formatINR(estimated.total))}`
-    ].join('. ')}/>}
-    <section className="card offline-preparation"><h2>{online?tr('Prepare offline billing','ऑफलाइन बिलिंग तैयार करें','Offline billing taiyar karein'):tr('You are offline','इंटरनेट बंद है','Internet band hai')}</h2>{online&&!offlineLoaded&&<button className="btn" disabled={preparingOffline||creating} onClick={prepareOffline}>{preparingOffline?tr('Preparing…','तैयार हो रहा है…','Taiyar ho raha hai…'):tr('Prepare this device','इस डिवाइस पर तैयार करें','Is device par taiyar karein')}</button>}{offlineLoaded&&online&&<button className="btn" onClick={()=>window.location.reload()}>{tr('Internet is back — reload','इंटरनेट वापस आया — पेज दोबारा खोलें','Internet wapas aaya — reload karein')}</button>}{offlineNotice&&<p role="status">{offlineNotice}</p>}{!online&&<p>{tr('Cash/credit bills stay pending on this device. AI and new products need internet.','नकद/उधार बिल इसी डिवाइस पर बाकी रहते हैं। AI और नए प्रोडक्ट के लिए इंटरनेट चाहिए।','Cash/udhaar bills isi device par pending rehte hain. AI aur naye products ke liye internet chahiye.')}</p>}</section>
-    <PendingOfflineBill organizationId={org.organizationId} onSynced={()=>{const uid=getFirebaseAuth().currentUser?.uid;if(uid)clearOfflineWorkspace(uid);setError(tr("Bill synced. Reload the catalog before the next sale.","बिल सिंक हो गया। अगली बिक्री से पहले प्रोडक्ट सूची रिफ्रेश करें।","Bill sync ho gaya. Agli sale se pehle product list refresh karein."));void listProducts('',true,250).then(result=>setProducts(result.data as unknown as Product[])).catch(()=>setError(tr("Bill synced, but catalog refresh failed. Reload before another sale.","बिल सिंक हो गया, लेकिन सूची रिफ्रेश नहीं हुई। अगली बिक्री से पहले पेज दोबारा खोलें।","Bill sync ho gaya, lekin list refresh nahi hui. Agli sale se pehle page dobara kholein.")));}} />
-    {storageError&&<p className="form-error" role="alert">{storageError}</p>}
-    {recovery&&<section className="card"><h2>{tr('Saved draft found','पिछला अधूरा बिल मिला','Pichhla adhoora bill mila')}</h2><p>{recovery.cart.length>0&&`${recovery.cart.length} ${t.items} · `}{new Date(recovery.savedAt).toLocaleString(language==='hi'?'hi-IN':'en-IN')}. {tr('This is a recovery copy, not proof of a completed invoice. Restore it to safely retry.','यह रिकवरी कॉपी है, पूरे हुए बिल की पुष्टि नहीं। सुरक्षित दोबारा कोशिश के लिए इसे खोलें।','Yeh recovery copy hai, poore hue bill ki pushti nahi. Surakshit dobara koshish ke liye ise kholein.')}</p><button className="btn btn-primary" onClick={restoreDraft}>{tr('Restore draft','अधूरा बिल खोलें','Adhoora bill kholein')}</button></section>}
-    {recoveryReady&&cart.length>0&&!storageError&&<p role="status">{tr('Draft saved on this device. The bill is final only after server confirmation.','अधूरा बिल इस डिवाइस पर सुरक्षित है। सर्वर की पुष्टि के बाद ही बिल पूरा होगा।','Adhoora bill is device par surakshit hai. Server ki pushti ke baad hi bill poora hoga.')}</p>}
-    {online&&!offlineLoaded&&<BillingQuickAdd barcodeDraft={barcodeDraft} onBatchSaved={async()=>{const result=await listProducts('',true,250);setProducts(result.data as unknown as Product[]);}} hindi={org.preferredLanguage!=='en'} disabled={creating} onCustomer={customer=>{setCustomers(current=>[customer,...current]);setCustomerId(customer.id);}} onProduct={product=>{setProducts(current=>mergeProducts(current,[product]));if(renderedGeneration===draftGeneration.current)addProduct(product);else setScanNotice(tr('Product saved. Select it for the current bill.','प्रोडक्ट सेव हो गया। मौजूदा बिल के लिए इसे चुनें।','Product save ho gaya. Abhi ke bill ke liye ise chunein.'));}}/>}
-    {online&&!offlineLoaded&&<PosAssist mode="bill" getBillReview={(draft,hindi)=>voiceBillReview(mergeVoiceBill(cart,draft),{customer:customerDetails.name.trim()||customers.find(c=>c.id===customerId)?.name||(hindi?'बिना नाम के ग्राहक':'Walk-in'),customerId,payment:paymentMethod,paid:amountPaid,discountType:effectiveType,discount:effectiveDiscount},hindi)} confirmLabel={tr('Confirm & save bill','पुष्टि करके बिल सेव करें','Confirm karke bill save karein')} reviewContext={`${tr('Adds to current cart','मौजूदा बिल में जुड़ेंगे','Abhi ke bill mein judenge')} (${cart.length}). ${t.customer}: ${customerDetails.name.trim()||customers.find(c=>c.id===customerId)?.name||t.walkInCustomer}. ${t.payment}: ${paymentMethod}. ${t.amountPaid}: ${amountPaid||(paymentMethod==='CREDIT'?'0':tr('Full amount','पूरी रकम','Poori rakam'))}. ${t.discount}: ${effectiveDiscount}${effectiveType==='PERCENT'?'%':' INR'}. ${tr('Change these below before confirming.','पुष्टि से पहले नीचे इन्हें बदल सकते हैं।','Confirm karne se pehle neeche inhein badal sakte hain.')}`} onConfirm={async draft=>{
-      const next=mergeVoiceBill(cart,draft);
-      await createBill(next,true);
-    }} onDraft={draft=>{
-      if(creating)throw new Error(tr("Wait for the current bill to finish saving.","मौजूदा बिल सेव होने तक रुकें।","Abhi ka bill save hone tak rukein."));
-      const next=mergeVoiceBill(cart,draft);
-      setCart(next);
-      setSuccess(null);setError('');
-    }}/>}
-    <div className="content-head pos-page-head"><div><span className="page-kicker">{portal==='staff'?t.counterKickerStaff:t.counterKickerOwner}</span><h1>{portal==='staff'?t.counterStaffTitle:t.counterOwnerTitle}</h1><p>{t.counterSub}</p></div><div className="counter-shortcut" aria-hidden="true">↵ <span>{t.searchFocused}</span></div></div>
-    {error&&<div className="form-error" role="alert">{error}</div>}
-    {success&&<div className="bill-success" role="status"><div><span>{t.billCreated}</span><h2>{success.invoiceNumber}</h2><p>{formatINR(success.total)} · {t.stockUpdated}</p></div><div className="hero-actions" style={{marginTop:0}}>{success.id&&<button className="btn btn-primary" onClick={()=>router.push(`${base}/invoice?id=${success.id}`)}>{tr('View receipt','रसीद देखें','Receipt dekhein')}</button>}<button className="btn" onClick={()=>setSuccess(null)}>{t.newBill}</button></div></div>}
-    <section className="card billing-customer-panel" aria-labelledby="billing-customer-title">
+  const customerPanel=(<section className="card billing-customer-panel" aria-labelledby="billing-customer-title">
       <div className="billing-step-heading"><span className="billing-step-index">01</span><div><h2 id="billing-customer-title">{tr('Customer details','ग्राहक का विवरण','Customer details')}</h2><p>{tr('Optional — choose a saved customer or enter a new name and mobile number.','वैकल्पिक — सेव ग्राहक चुनें या नया नाम और मोबाइल नंबर भरें।','Optional — saved customer chunein ya naya naam aur mobile number bharein.')}</p></div></div>
       <div className="billing-customer-layout">
         <div className="field"><label htmlFor="billing-customer-select">{t.customer}</label><select id="billing-customer-select" className="select" value={customerId} onChange={event=>{setCustomerId(event.target.value);if(event.target.value)setCustomerDetails({name:'',phone:''});}}><option value="">{t.walkInCustomer}</option>{customers.map(customer=><option key={customer.id} value={customer.id}>{customer.name}{customer.phone?` · ${customer.phone}`:''}</option>)}</select></div>
         <CheckoutCustomer value={customerDetails} onChange={updateCustomerDetails} disabled={creating} offline={!online||offlineLoaded}/>
       </div>
-    </section>
-    <div className="billing-grid premium-counter">
-      <section className="card billing-products"><div className="billing-step-heading billing-products-heading"><span className="billing-step-index">02</span><div><h2>{tr('Add products','प्रोडक्ट जोड़ें','Product jodein')}</h2><p>{tr('Search, scan a barcode, or tap an item to add it.','खोजें, बारकोड स्कैन करें या आइटम जोड़ने के लिए टैप करें।','Search karein, barcode scan karein, ya item jodne ke liye tap karein.')}</p></div></div><div className="billing-scanner-area"><CameraBarcodeScanner hindi={org.preferredLanguage!=='en'} disabled={creating} onScan={scannedBarcode}/>{scanNotice&&<p role="status">{scanNotice}</p>}</div><div className="billing-search"><span className="search-mark" aria-hidden="true">⌕</span><input autoFocus={!simpleMode} aria-label={t.scanSearch} autoComplete="off" className="input" placeholder={t.scanSearch} value={query} onChange={e=>setQuery(e.target.value)} onKeyDown={handleSearchKeyDown}/></div>{catalogBusy&&<div className="catalog-search-state" role="status">{searchStatus}</div>}<div className="product-picker">{filteredProducts.map(product=><button type="button" key={product.id} className="product-pick" disabled={creating||Number(product.stock)<=0} onClick={()=>addProduct(product)}><span><strong>{product.name}</strong><small>{product.sku||product.barcode||`${Number(product.tax_rate)}% GST`}</small></span><span className="product-pick-right"><strong>{formatINR(product.selling_price)}</strong><small className={Number(product.stock)<=5?'stock-low':''}>{Number(product.stock)} {product.unit}</small></span></button>)}{filteredProducts.length===0&&!catalogBusy&&<div className="empty-state">{t.noMatchingProducts}</div>}</div></section>
-      <section className="card bill-cart"><div className="bill-cart-head"><div><span className="page-kicker">{t.currentBill}</span><h2>{cart.length} {cart.length===1?t.item:t.items}</h2></div><button type="button" className="text-danger" onClick={()=>{draftGeneration.current++;setCart([]);}}>{t.clear}</button></div><div className="cart-list">{cart.length===0?<div className="empty-state bill-empty"><span className="empty-receipt" aria-hidden="true">▤</span><strong>{t.startProduct}</strong><br/>{t.searchTapAdd}</div>:cart.map(item=><div className="cart-row" key={item.id}><div><strong>{item.name}</strong><small>{formatINR(item.selling_price)} · {Number(item.tax_rate)}% GST</small></div><div className="qty-control" aria-label={`${item.name}: ${t.quantity}`}><button type="button" aria-label={`${tr('Reduce quantity','मात्रा घटाएँ','Matra ghatayein')}: ${item.name}`} onClick={()=>setQuantity(item.id,item.quantity-1)}>-</button><QuantityInput name={item.name} value={item.quantity} stock={Number(item.stock)} onCommit={quantity=>setQuantity(item.id,quantity)}/><button type="button" aria-label={`${tr('Increase quantity','मात्रा बढ़ाएँ','Matra badhayein')}: ${item.name}`} onClick={()=>setQuantity(item.id,item.quantity+1)}>+</button></div><strong>{formatINR(Number(item.selling_price)*item.quantity)}</strong><button type="button" aria-label={`${t.remove}: ${item.name}`} className="cart-remove" onClick={()=>setCart(c=>c.filter(x=>x.id!==item.id))}>×</button></div>)}</div>
-        <div className="bill-options">
+    </section>);
+  const paymentOptions=(<div className="bill-options">
+          <div className="discount-row service-charge-row">
+            <div className="field"><label htmlFor="bill-service-charge">{tr('Service charge (₹)','सेवा शुल्क (₹)','Service charge (₹)')}</label><input id="bill-service-charge" className="input" type="number" min="0" step="0.01" disabled={!policy.serviceCharges} value={serviceCharge} onChange={e=>setServiceCharge(e.target.value)}/></div>
+            <div className="field"><label htmlFor="bill-service-tax">{tr('Service GST % (optional)','सेवा GST % (वैकल्पिक)','Service GST % (optional)')}</label><input id="bill-service-tax" className="input" type="number" min="0" max="100" step="0.01" disabled={!policy.serviceCharges} value={serviceChargeTaxRate} onChange={e=>setServiceChargeTaxRate(e.target.value)}/></div>
+          </div>
+          {!policy.serviceCharges&&<p className="muted">{tr('Service charges become available after the server update.','सर्वर अपडेट के बाद सेवा शुल्क उपलब्ध होगा।','Server update ke baad service charges available honge.')}</p>}
+
           {portal==='owner'?<div className="discount-row"><div className="field"><label>{t.discount}</label><select className="select" value={discountType} onChange={e=>setDiscountType(e.target.value as 'PERCENT'|'FLAT')}><option value="PERCENT">{t.percentage}</option><option value="FLAT">{t.flat}</option></select></div><div className="field"><label>{t.value}</label><input className="input" type="number" min="0" step="0.01" value={discountValue} onChange={e=>setDiscountValue(e.target.value)}/></div></div>:policy.allowStaffDiscount?<div className="field"><label>{t.discount} % <span className="muted">({t.ownerDiscountLimit} {policy.staffDiscountLimit}%)</span></label><input className="input" type="number" min="0" max={policy.staffDiscountLimit} step="0.5" value={discountValue} onChange={e=>setDiscountValue(e.target.value)}/></div>:<div className="staff-policy-note">{t.discountOwnerOnly}</div>}
           <div className="payment-methods" aria-label={t.paymentMethod}>{['CASH','UPI','CARD','CREDIT'].map(method=><button type="button" aria-pressed={paymentMethod===method} className={paymentMethod===method?'active':''} key={method} onClick={()=>setPaymentMethod(method)}>{method==='CASH'?tr('Cash','नकद','Cash'):method==='CREDIT'?tr('Credit','उधार','Udhaar'):method==='CARD'?tr('Card','कार्ड','Card'):method}</button>)}</div>
           <div className="field"><label>{t.amountPaid} <span className="muted">({t.amountPaidHint})</span></label><input className="input" type="number" inputMode="decimal" min="0" step="0.01" placeholder={paymentMethod==='CREDIT'?'0':estimated.total.toFixed(2)} value={amountPaid} onChange={e=>setAmountPaid(e.target.value)}/></div>
-        </div>
-        <div className="bill-totals"><div><span>{t.taxable}</span><strong>{formatINR(estimated.base)}</strong></div><div><span>{t.discount}</span><strong>- {formatINR(estimated.discount)}</strong></div><div><span>GST</span><strong>{formatINR(estimated.tax)}</strong></div><div className="bill-grand"><span>{t.total}</span><strong>{formatINR(estimated.total)}</strong></div></div>
-        <div className="field"><label htmlFor="billing-printer">{tr('Print to','प्रिंटर चुनें','Printer chunein')}</label><select id="billing-printer" className="select" value={printTarget} onChange={e=>setPrintTarget(e.target.value as 'sc03'|'system')}><option value="sc03">{tr('SC03h Bluetooth mini printer','SC03h ब्लूटूथ मिनी प्रिंटर','SC03h Bluetooth mini printer')}</option><option value="system">{tr('System printer / PDF','सिस्टम प्रिंटर / PDF','System printer / PDF')}</option></select></div>
+        </div>);
+  const printerOptions=(<><div className="field"><label htmlFor="billing-printer">{tr('Print to','प्रिंटर चुनें','Printer chunein')}</label><select id="billing-printer" className="select" value={printTarget} onChange={e=>setPrintTarget(e.target.value as 'sc03'|'system')}>{bluetoothPrinting&&<option value="sc03">{tr('SC03h Bluetooth mini printer','SC03h ब्लूटूथ मिनी प्रिंटर','SC03h Bluetooth mini printer')}</option>}<option value="system">{tr('System printer / PDF','सिस्टम प्रिंटर / PDF','System printer / PDF')}</option></select>{!bluetoothPrinting&&<small className="muted">{tr('Direct Bluetooth is unavailable in this browser. Use system printing or save a PDF.','इस ब्राउज़र में सीधे Bluetooth प्रिंट उपलब्ध नहीं है। सिस्टम प्रिंट या PDF चुनें।','Is browser mein direct Bluetooth print available nahi hai. System print ya PDF use karein.')}</small>}</div>
         {printerNotice&&<p role="status">{printerNotice}</p>}
-        <div className="billing-print-guide"><span className="billing-print-guide-mark" aria-hidden="true">i</span><p><strong>{tr('Quick print guide','प्रिंट करने का तरीका','Print karne ka tareeka')}</strong><br/>{tr('Choose SC03 for direct Bluetooth printing or System/PDF for the browser dialog. Save & Print stores the bill first; if printing is interrupted, reopen the receipt instead of creating the bill again.','सीधे Bluetooth प्रिंट के लिए SC03 या ब्राउज़र डायलॉग के लिए System/PDF चुनें। Save & Print पहले बिल सेव करता है; प्रिंट रुकने पर नया बिल बनाने के बजाय रसीद फिर खोलें।','Direct Bluetooth print ke liye SC03 ya browser dialog ke liye System/PDF chunein. Save & Print pehle bill save karta hai; print ruk jaaye to naya bill banane ke bajay receipt dobara kholein.')}</p></div>
+        <div className="billing-print-guide"><span className="billing-print-guide-mark" aria-hidden="true">i</span><p><strong>{tr('Quick print guide','प्रिंट करने का तरीका','Print karne ka tareeka')}</strong><br/>{tr('Choose SC03 for direct Bluetooth printing or System/PDF for the browser dialog. Save & Print stores the bill first; if printing is interrupted, reopen the receipt instead of creating the bill again.','सीधे Bluetooth प्रिंट के लिए SC03 या ब्राउज़र डायलॉग के लिए System/PDF चुनें। Save & Print पहले बिल सेव करता है; प्रिंट रुकने पर नया बिल बनाने के बजाय रसीद फिर खोलें।','Direct Bluetooth print ke liye SC03 ya browser dialog ke liye System/PDF chunein. Save & Print pehle bill save karta hai; print ruk jaaye to naya bill banane ke bajay receipt dobara kholein.')}</p></div></>);
+
+  return <Shell businessName={org.organizationName} language={org.preferredLanguage}>
+    <fieldset disabled={creating||quickAddBusy} style={{border:0,padding:0,margin:0,minWidth:0}}>
+    <div className="content-head pos-page-head billing-mode-header">
+      <div><h1>{billingMode==='manual'?(portal==='staff'?t.counterStaffTitle:t.counterOwnerTitle):tr('AI billing','AI बिलिंग','AI billing')}</h1></div>
+      <button type="button" className="btn billing-mode-switch" disabled={creating||assistantBusy||quickAddBusy} onClick={()=>{
+        if(submitting.current||assistantBusy||quickAddBusy)return;
+        draftGeneration.current++;
+        setAiOpened(true);
+        setBillingMode(current=>current==='manual'?'ai':'manual');
+      }}>{billingMode==='manual'?tr('Switch to AI billing','AI बिलिंग खोलें','AI billing par jayein'):tr('Switch to manual billing','मैन्युअल बिलिंग खोलें','Manual billing par jayein')}</button>
+    </div>
+    {(!online||offlineLoaded)&&<section className="card offline-preparation">
+      <h2>{online?tr('Connection restored','इंटरनेट वापस आ गया','Internet wapas aa gaya'):tr('You are offline','इंटरनेट बंद है','Internet band hai')}</h2>
+      {offlineNotice&&<p role="status">{offlineNotice}</p>}
+      {online&&<button type="button" className="btn" onClick={()=>window.location.reload()}>{tr('Reload billing','बिलिंग दोबारा खोलें','Billing dobara kholein')}</button>}
+      {!online&&<p>{tr('Cash and credit bills stay on this device until you sync.','सिंक करने तक नकद और उधार बिल इस डिवाइस पर रहेंगे।','Sync karne tak cash aur udhaar bills is device par rahenge.')}</p>}
+    </section>}
+    <PendingOfflineBill organizationId={org.organizationId} onSynced={()=>{const uid=getFirebaseAuth().currentUser?.uid;if(uid)clearOfflineWorkspace(uid);setError(tr("Bill synced. Reload the catalog before the next sale.","बिल सिंक हो गया। अगली बिक्री से पहले प्रोडक्ट सूची रिफ्रेश करें।","Bill sync ho gaya. Agli sale se pehle product list refresh karein."));void listProducts('',true,250).then(result=>setProducts(result.data as unknown as Product[])).catch(()=>setError(tr("Bill synced, but catalog refresh failed. Reload before another sale.","बिल सिंक हो गया, लेकिन सूची रिफ्रेश नहीं हुई। अगली बिक्री से पहले पेज दोबारा खोलें।","Bill sync ho gaya, lekin list refresh nahi hui. Agli sale se pehle page dobara kholein.")));}} />
+    {storageError&&<p className="form-error" role="alert">{storageError}</p>}
+    {recovery&&<section className="card"><h2>{tr('Saved draft found','पिछला अधूरा बिल मिला','Pichhla adhoora bill mila')}</h2><p>{recovery.cart.length>0&&`${recovery.cart.length} ${t.items} · `}{new Date(recovery.savedAt).toLocaleString(language==='hi'?'hi-IN':'en-IN')}. {tr('This is a recovery copy, not proof of a completed invoice. Restore it to safely retry.','यह रिकवरी कॉपी है, पूरे हुए बिल की पुष्टि नहीं। सुरक्षित दोबारा कोशिश के लिए इसे खोलें।','Yeh recovery copy hai, poore hue bill ki pushti nahi. Surakshit dobara koshish ke liye ise kholein.')}</p><button className="btn btn-primary" onClick={restoreDraft}>{tr('Restore draft','अधूरा बिल खोलें','Adhoora bill kholein')}</button></section>}
+    {recoveryReady&&cart.length>0&&!storageError&&<p role="status">{tr('Draft saved on this device. The bill is final only after server confirmation.','अधूरा बिल इस डिवाइस पर सुरक्षित है। सर्वर की पुष्टि के बाद ही बिल पूरा होगा।','Adhoora bill is device par surakshit hai. Server ki pushti ke baad hi bill poora hoga.')}</p>}
+    {error&&<div className="form-error" role="alert">{error}</div>}
+    {success&&<div className="bill-success" role="status"><div><span>{t.billCreated}</span><h2>{success.invoiceNumber}</h2><p>{formatINR(success.total)} · {t.stockUpdated}</p></div><div className="hero-actions" style={{marginTop:0}}>{success.id&&<button className="btn btn-primary" onClick={()=>router.push(`${base}/invoice?id=${success.id}`)}>{tr('View receipt','रसीद देखें','Receipt dekhein')}</button>}<button className="btn" onClick={()=>setSuccess(null)}>{t.newBill}</button></div></div>}
+    {aiOpened&&<div hidden={billingMode!=='ai'}><PosAssist mode="bill" active={billingMode==='ai'} onBusyChange={setAssistantBusy} onCatalogProduct={product=>setProducts(current=>mergeProducts(current,[product]))} getBillReview={(draft,hindi)=>voiceBillReview(mergeVoiceBill(cart,draft),{customer:customerDetails.name.trim()||customers.find(c=>c.id===customerId)?.name||(hindi?'बिना नाम के ग्राहक':'Walk-in'),customerId,customerPhone:customerDetails.phone,payment:paymentMethod,paid:amountPaid,discountType:effectiveType,discount:effectiveDiscount,serviceCharge:Number(serviceCharge||0),serviceChargeTaxRate:Number(serviceChargeTaxRate||0)},hindi)} printTargetLabel={printTarget==='sc03'?'SC03h Bluetooth':tr('System printer / PDF','सिस्टम प्रिंटर / PDF','System printer / PDF')} reviewContext={`${tr('Adds to current cart','मौजूदा बिल में जुड़ेंगे','Abhi ke bill mein judenge')} (${cart.length}). ${t.customer}: ${customerDetails.name.trim()||customers.find(c=>c.id===customerId)?.name||t.walkInCustomer}. ${t.payment}: ${paymentMethod}. ${t.amountPaid}: ${amountPaid||(paymentMethod==='CREDIT'?'0':tr('Full amount','पूरी रकम','Poori rakam'))}. ${t.discount}: ${effectiveDiscount}${effectiveType==='PERCENT'?'%':' INR'}. ${tr('Open Customer, payment & printer below to change these details.','इन्हें बदलने के लिए नीचे ग्राहक, भुगतान और प्रिंटर खोलें।','Inhein badalne ke liye neeche Customer, payment aur printer kholein.')}`} onConfirm={(draft, printAfterSave)=>{
+      const next=mergeVoiceBill(cart,draft);
+      return createBill(next,true,printAfterSave);
+    }} onDraft={draft=>{
+      if(creating)throw new Error(tr("Wait for the current bill to finish saving.","मौजूदा बिल सेव होने तक रुकें।","Abhi ka bill save hone tak rukein."));
+      const next=mergeVoiceBill(cart,draft);
+      setCart(next);
+      setSuccess(null);setError('');
+      setBillingMode('manual');
+    }}/></div>}
+    {billingMode==='ai'&&<details className="card billing-ai-options">
+      <summary>{tr('Customer, payment & printer','ग्राहक, भुगतान और प्रिंटर','Customer, payment aur printer')}</summary>
+      {customerPanel}{paymentOptions}{printerOptions}
+    </details>}
+    {billingMode==='manual'&&<>
+    {customerPanel}
+    {online&&!offlineLoaded&&barcodeDraft&&<BillingQuickAdd
+      key={barcodeDraft.nonce}
+      barcodeDraft={barcodeDraft}
+      disabled={creating}
+      onBusyChange={setQuickAddBusy}
+      onClose={()=>{setBarcodeDraft(undefined);setScanNotice('');}}
+      onProduct={product=>{
+        setProducts(current=>mergeProducts(current,[product]));
+        setBarcodeDraft(current=>current?.nonce===barcodeDraft.nonce?undefined:current);
+        if(renderedGeneration===draftGeneration.current&&!submitting.current){
+          addProduct(product);
+          setScanNotice(`${product.name}: ${tr('Added to bill.','बिल में जोड़ा गया।','Bill mein joda gaya.')}`);
+        }else{
+          setScanNotice(tr('Product saved. Select it for the current bill.','प्रोडक्ट सेव हो गया। मौजूदा बिल के लिए इसे चुनें।','Product save ho gaya. Abhi ke bill ke liye ise chunein.'));
+        }
+      }}
+    />}
+    <div className="billing-grid premium-counter">
+      <section className="card billing-products" aria-label={tr('Add products','प्रोडक्ट जोड़ें','Product jodein')}>
+        <div className="billing-search">
+          <div className="billing-search-field">
+            <span className="search-mark" aria-hidden="true">⌕</span>
+            <input
+              ref={productSearch} autoFocus autoComplete="off" className="input"
+              aria-label={tr('Search by product name, SKU or barcode','प्रोडक्ट का नाम, SKU या बारकोड खोजें','Product name, SKU ya barcode se search karein')}
+              placeholder={tr('Search products','प्रोडक्ट खोजें','Product search karein')}
+              value={query} onChange={event=>changeProductQuery(event.target.value)} onKeyDown={handleSearchKeyDown}
+            />
+          </div>
+          <CameraBarcodeScanner
+            label={tr('Scan','स्कैन','Scan')} triggerClassName="btn btn-primary billing-scan-button"
+            disabled={creating} onScan={scannedBarcode}
+          />
+        </div>
+        {scanNotice&&<p className="catalog-search-state" role="status">{scanNotice}</p>}
+        {searchText&&<>
+          {catalogBusy&&<p className="catalog-search-state" role="status">{searchStatus}</p>}
+          {remoteMatches?.failed&&<p className="catalog-search-state" role="status">{tr('Could not search the full catalog. Try again.','पूरी प्रोडक्ट सूची नहीं खोज सके। दोबारा कोशिश करें।','Poori product list search nahi hui. Dobara try karein.')}</p>}
+          {filteredProducts.length>0?<ul className="product-picker billing-search-results" aria-label={tr('Matching products','मिलते-जुलते प्रोडक्ट','Matching products')}>
+            {filteredProducts.map(product=><li className="billing-search-result" key={product.id}>
+              <span className="billing-result-name"><strong>{product.name}</strong><small>{product.sku||product.barcode||`${Number(product.tax_rate)}% GST`}</small></span>
+              <span className="billing-result-price"><strong>{formatINR(product.selling_price)}</strong><small className={Number(product.stock)<=5?'stock-low':''}>{Number(product.stock)} {product.unit}</small></span>
+              <button
+                type="button" className="btn billing-result-add" disabled={creating||Number(product.stock)<=0}
+                aria-label={tr(`Add ${product.name}`,`${product.name} जोड़ें`,`${product.name} add karein`)}
+                onClick={()=>addProduct(product)}
+              >{tr('Add','जोड़ें','Add')}</button>
+            </li>)}
+          </ul>:!catalogBusy&&!remoteMatches?.failed&&<div className="catalog-search-state" role="status"><p>{t.noMatchingProducts}</p>{online&&!offlineLoaded?<button type="button" className="btn btn-primary" disabled={creating||quickAddBusy} onClick={()=>setBarcodeDraft({name:searchText,barcode:'',nonce:Date.now()})}>{tr('Add','जोड़ें','Add')} “{searchText}”</button>:<p>{tr('Connect to the internet to save a new catalog product.','नया सामान सूची में सेव करने के लिए इंटरनेट जोड़ें।','Naya product catalog mein save karne ke liye internet jodein.')}</p>}</div>}
+        </>}
+      </section>
+      <section className="card bill-cart"><div className="bill-cart-head"><div><span className="page-kicker">{t.currentBill}</span><h2>{cart.length} {cart.length===1?t.item:t.items}</h2></div><button type="button" className="text-danger" onClick={()=>{draftGeneration.current++;setCart([]);}}>{t.clear}</button></div><div className="cart-list">{cart.length===0?<div className="empty-state bill-empty"><span className="empty-receipt" aria-hidden="true">▤</span><strong>{t.startProduct}</strong><br/>{t.searchTapAdd}</div>:cart.map(item=><div className="cart-row" key={item.id}><div><strong>{item.name}</strong><small>{formatINR(item.selling_price)} · {Number(item.tax_rate)}% GST</small></div><div className="qty-control" aria-label={`${item.name}: ${t.quantity}`}><button type="button" aria-label={`${tr('Reduce quantity','मात्रा घटाएँ','Matra ghatayein')}: ${item.name}`} onClick={()=>setQuantity(item.id,item.quantity-1)}>-</button><QuantityInput name={item.name} value={item.quantity} stock={Number(item.stock)} onCommit={quantity=>setQuantity(item.id,quantity)}/><button type="button" aria-label={`${tr('Increase quantity','मात्रा बढ़ाएँ','Matra badhayein')}: ${item.name}`} onClick={()=>setQuantity(item.id,item.quantity+1)}>+</button></div><strong>{formatINR(Number(item.selling_price)*item.quantity)}</strong><button type="button" aria-label={`${t.remove}: ${item.name}`} className="cart-remove" onClick={()=>setCart(c=>c.filter(x=>x.id!==item.id))}>×</button></div>)}</div>
+        {paymentOptions}
+        <div className="bill-totals"><div><span>{t.taxable}</span><strong>{formatINR(estimated.base)}</strong></div><div><span>{t.discount}</span><strong>- {formatINR(estimated.discount)}</strong></div><div><span>{tr('Service charge','सेवा शुल्क','Service charge')}</span><strong>{formatINR(estimated.serviceCharge)}</strong></div><div><span>GST</span><strong>{formatINR(estimated.tax)}</strong></div><div className="bill-grand"><span>{t.total}</span><strong>{formatINR(estimated.total)}</strong></div></div>
+        {printerOptions}
         <div className="billing-save-actions">
           <button type="button" className="btn" style={{width:'100%'}} disabled={creating||cart.length===0} onClick={()=>void createBill(cart,false,false)}>{creating?t.creatingBill:(tr('Save only','केवल सेव करें','Sirf save karein'))}</button>
           <button type="button" className="btn btn-primary" style={{width:'100%'}} disabled={creating||cart.length===0||!online||offlineLoaded} onClick={()=>void createBill(cart,false,true)}>{creating?t.creatingBill:(tr('Save & print','सेव और प्रिंट करें','Save aur print karein'))}</button>
@@ -431,6 +541,7 @@ export default function BillingWorkspace({portal}:Props){
         {(!online||offlineLoaded)&&<p className="billing-note">{tr('Web printing needs an online invoice. Save only keeps eligible offline bills queued safely.','वेब प्रिंटिंग के लिए ऑनलाइन बिल चाहिए। केवल सेव करें से योग्य ऑफलाइन बिल सुरक्षित बाकी रहते हैं।','Web printing ke liye online bill chahiye. Sirf save karein se eligible offline bills surakshit pending rehte hain.')}</p>}
       </section>
     </div>
-    </div></fieldset>
+    </>}
+    </fieldset>
   </Shell>;
 }

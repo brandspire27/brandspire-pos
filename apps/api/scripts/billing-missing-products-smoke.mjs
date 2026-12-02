@@ -1,0 +1,14 @@
+import assert from 'node:assert/strict';
+import {PosAssistService} from '../dist/pos/pos-assist.service.js';
+const milk={id:'c98f626d-f97b-4a2d-a5f6-d58f34e046df',name:'Milk',stock:20,selling_price:20,tax_rate:0,tax_inclusive:0,unit:'pcs'};
+const service=new PosAssistService({listProducts:async(_,filter)=>!filter.query||filter.query.toLowerCase()==='milk'?[milk]:[]});
+const result=await service.draft('test',{mode:'bill',text:'2 milk and 3 tea',allowMissingProducts:true});
+assert.equal(result.items.length,1);assert.equal(result.items[0].quantity,2);
+assert.equal(result.missingProducts.length,1);assert.equal(result.missingProducts[0].quantity,3);
+assert.match(result.missingProducts[0].name,/tea/i);
+const allMissing=await service.draft('test',{mode:'bill',text:'2 tea',allowMissingProducts:true});
+assert.equal(allMissing.items.length,0);assert.equal(allMissing.missingProducts.length,1);
+const known=await service.draft('test',{mode:'bill',text:'2 milk',allowMissingProducts:true});
+assert.equal(known.items[0].product.id,milk.id);assert.equal(known.missingProducts.length,0);
+await assert.rejects(service.draft('test',{mode:'bill',text:'25 milk',allowMissingProducts:true}),/stock/i);
+console.log('Missing-product drafts passed: mixed and empty catalogs retain every requested quantity; stock limits are still enforced.');

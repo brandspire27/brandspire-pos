@@ -87,9 +87,9 @@ const helpItems: HelpItem[] = [
     id:'offline', keywords:['offline','internet','network','connection','बिना इंटरनेट','नेट'],
     q:{en:'What works without internet?',hi:'बिना इंटरनेट क्या काम करेगा?',hinglish:'Offline mein kya chalega?'},
     a:{
-      en:'While online, open billing and prepare offline billing on this device before losing internet. The prepared web copy supports saved products/customers for up to 24 hours. Save Only queues cash/credit bills on this device; reconnect and Sync before the next online sale. Keep browser data intact. Online AI, new products/customers and web invoice printing need internet. This basic help works after the app is loaded.',
-      hi:'इंटरनेट रहते बिलिंग खोलें और इसी डिवाइस पर ऑफलाइन तैयार करें। तैयार वेब कॉपी में सेव किया सामान और ग्राहक 24 घंटे तक उपलब्ध रहते हैं। केवल सेव से नकद/उधार बिल इसी डिवाइस पर लंबित रहते हैं; इंटरनेट आने पर अगली ऑनलाइन बिक्री से पहले सिंक करें। ब्राउज़र का डेटा न मिटाएँ। ऑनलाइन AI, नए सामान/ग्राहक और वेब बिल प्रिंट के लिए इंटरनेट चाहिए। ऐप खुलने के बाद यह सामान्य मदद उपलब्ध रहती है।',
-      hinglish:'Internet rehte billing kholo aur isi device par offline taiyar karo. Taiyar web copy mein saved products/customers 24 ghante tak milte hain. Save Only cash/credit bill isi device par pending rakhta hai; internet aane par agli online sale se pehle Sync karo. Browser data mat mitao. Online AI, naye products/customers aur web invoice print ke liye internet chahiye. App load hone ke baad basic help chalti hai.'
+      en:'While online, open Dashboard → Offline billing setup → Prepare this device. Then open Create Bill and bookmark that page. Up to 500 saved products and 500 customers remain available for up to 24 hours; prepare again after stock changes. Save Only queues cash/credit bills on this device; reconnect and Sync before the next online sale. Keep browser data intact. Online AI, new products/customers and web invoice printing need internet. This basic help works after the app is loaded.',
+      hi:'इंटरनेट रहते डैशबोर्ड → इस डिवाइस पर ऑफलाइन बिलिंग → इस डिवाइस को तैयार करें खोलें। फिर बिल बनाएँ खोलकर उस पेज को बुकमार्क करें। अधिकतम 500 सेव किए उत्पाद और 500 ग्राहक 24 घंटे तक उपलब्ध रहते हैं; स्टॉक बदलने पर दोबारा तैयार करें। केवल सेव से नकद/उधार बिल इसी डिवाइस पर लंबित रहते हैं; इंटरनेट आने पर अगली ऑनलाइन बिक्री से पहले सिंक करें। ब्राउज़र का डेटा न मिटाएँ। ऑनलाइन AI, नए सामान/ग्राहक और वेब बिल प्रिंट के लिए इंटरनेट चाहिए। ऐप खुलने के बाद यह सामान्य मदद उपलब्ध रहती है।',
+      hinglish:'Internet rehte Dashboard → Is device par offline billing → Is device ko taiyar karein kholo. Phir Create Bill kholkar us page ko bookmark karo. 500 tak saved products aur 500 customers 24 ghante tak milte hain; stock badalne par dobara taiyar karo. Save Only cash/credit bill isi device par pending rakhta hai; internet aane par agli online sale se pehle Sync karo. Browser data mat mitao. Online AI, naye products/customers aur web invoice print ke liye internet chahiye. App load hone ke baad basic help chalti hai.'
     }
   }
 ];
@@ -127,7 +127,7 @@ export default function BrandspireAssist({ language, role }: Props) {
     setOnlineBusy(true);setAnswer('');
     try{
       const response=await askBusinessInsights(query.trim());
-      if(!response.data.configured){setOnlineError(response.data.message||p8.aiUnavailable);}
+      if(!response.data.configured){setOnlineError(uiText(language,'You can use Offline Help for basic guidance.','सामान्य जानकारी के लिए ऑफलाइन मदद का इस्तेमाल करें।','Basic madad ke liye Offline Help use karein.'));}
       else setAnswer(response.data.answer||p8.aiUnavailable);
     }catch(error){setOnlineError(error instanceof Error?error.message:p8.aiUnavailable);}
     finally{setOnlineBusy(false);}

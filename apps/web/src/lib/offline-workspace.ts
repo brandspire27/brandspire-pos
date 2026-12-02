@@ -2,7 +2,7 @@ import type { CurrentOrganization } from './pos';
 export type OfflineWorkspace = {
   version:1; uid:string; portal:'owner'|'staff'; savedAt:number;
   organization:CurrentOrganization; products:Record<string,unknown>[]; customers:Record<string,unknown>[];
-  policy:{allowStaffDiscount:boolean;staffDiscountLimit:number;defaultPayment:string};
+  policy:{allowStaffDiscount:boolean;staffDiscountLimit:number;defaultPayment:string;serviceCharges?:boolean};
 };
 const PREFIX='brandspire.offline-workspace:';
 export function offlineWorkspaceValid(row:OfflineWorkspace,uid:string,portal:string,now=Date.now()){
@@ -18,7 +18,9 @@ export function saveOfflineWorkspace(row:OfflineWorkspace){localStorage.setItem(
 export function readOfflineWorkspace(uid:string,portal:'owner'|'staff'):OfflineWorkspace|null{
   try{const row=JSON.parse(localStorage.getItem(PREFIX+uid+':'+portal)??'null');return offlineWorkspaceValid(row,uid,portal)?row:null;}catch{return null;}
 }
-export function clearOfflineWorkspace(uid:string){for(const portal of ['owner','staff'])localStorage.removeItem(PREFIX+uid+':'+portal);}
+export function clearOfflineWorkspace(uid:string,portal?:'owner'|'staff'){
+  for(const scope of portal?[portal]:['owner','staff'])localStorage.removeItem(PREFIX+uid+':'+scope);
+}
 export async function prepareOfflineShell(portal:'owner'|'staff'){
   if(process.env.NODE_ENV!=='production')throw new Error('Offline reopening needs a production build (next build + next start) or the deployed website.');
   if(!('serviceWorker' in navigator)||!window.isSecureContext)throw new Error('Offline reopening requires HTTPS or localhost and service worker support.');

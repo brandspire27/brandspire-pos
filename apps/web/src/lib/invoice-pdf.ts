@@ -6,6 +6,8 @@ export type PdfInvoice = {
   payment_method: string | null;
   subtotal: number;
   discount_amount: number;
+  service_charge?: number;
+  service_charge_tax_rate?: number;
   taxable_amount: number;
   cgst: number;
   sgst: number;
@@ -134,7 +136,12 @@ export function buildA4InvoicePdf(input: {
     doc.line(left, y - 2, right, y - 2);
   }
 
-  if (y > 230) {
+  // Keep all totals together above the footer, including an optional charge and GST rate.
+  const totalsHeight = 21 + 5 * (Number(Number(invoice.discount_amount) > 0)
+    + Number(Number(invoice.service_charge) > 0) + Number(Number(invoice.service_charge) > 0 && Number(invoice.service_charge_tax_rate) > 0)
+    + Number(Number(invoice.cgst) > 0) + Number(Number(invoice.sgst) > 0) + Number(Number(invoice.igst) > 0))
+    + (Number(invoice.amount_due) > 0 ? 6 : 0);
+  if (y + 4 + totalsHeight > 278) {
     doc.addPage();
     y = 20;
   } else {
@@ -153,6 +160,15 @@ export function buildA4InvoicePdf(input: {
 
   totalLine('Subtotal', invoice.subtotal);
   if (Number(invoice.discount_amount) > 0) totalLine('Discount', -Number(invoice.discount_amount));
+  if (Number(invoice.service_charge) > 0) {
+    totalLine('Service charge', Number(invoice.service_charge));
+    if (Number(invoice.service_charge_tax_rate) > 0) {
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8);
+      doc.text(`GST @ ${Number(invoice.service_charge_tax_rate)}%`, labelX, y);
+      y += 5;
+    }
+  }
   totalLine('Taxable', invoice.taxable_amount);
   if (Number(invoice.cgst) > 0) totalLine('CGST', invoice.cgst);
   if (Number(invoice.sgst) > 0) totalLine('SGST', invoice.sgst);

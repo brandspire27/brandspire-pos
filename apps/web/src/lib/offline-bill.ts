@@ -1,4 +1,17 @@
 export type OfflineBill = { key:string; id:string; createdAt:number; input:Record<string,unknown>; lines:{name:string;quantity:number}[] };
+// Validate both before storing a new bill and before retrying a saved bill.
+// Older bills omit these fields; keep their original input and idempotency identity intact.
+export function validateOfflineBillInput(input:Record<string,unknown>):Record<string,unknown>{
+  const charge=input.serviceCharge===undefined?0:input.serviceCharge;
+  const rate=input.serviceChargeTaxRate===undefined?0:input.serviceChargeTaxRate;
+  if(typeof charge!=='number'||!Number.isFinite(charge)||charge<0||!Number.isSafeInteger(Math.round(charge*100))){
+    throw new Error('Service charge must be a valid non-negative amount.');
+  }
+  if(typeof rate!=='number'||!Number.isFinite(rate)||rate<0||rate>100){
+    throw new Error('Service charge GST must be a valid percentage from 0 to 100.');
+  }
+  return input;
+}
 async function database():Promise<IDBDatabase>{
   return new Promise((resolve,reject)=>{
     const request=indexedDB.open('brandspire-offline-bills',3);
@@ -33,6 +46,7 @@ export async function pendingBills(key:string):Promise<OfflineBill[]>{
 }
 export async function pendingBill(key:string):Promise<OfflineBill|null>{return (await pendingBills(key))[0]??null;}
 export async function queueBill(bill:OfflineBill,stock?:Record<string,number>){
+  validateOfflineBillInput(bill.input);
   const db=await database();
   try{await new Promise<void>((resolve,reject)=>{const tx=db.transaction('queue','readwrite');const store=tx.objectStore('queue');
     const existing=store.index('account').getAll(bill.key);

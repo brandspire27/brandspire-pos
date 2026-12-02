@@ -6,6 +6,7 @@ import { useRouter } from 'next/navigation';
 import OwnerShell from '@/components/pos/OwnerShell';
 import SubscriptionBanner from '@/components/pos/SubscriptionBanner';
 import WorkspaceLoader from '@/components/pos/WorkspaceLoader';
+import OfflineBillingSetup from '@/components/pos/OfflineBillingSetup';
 import { formatINR, getCurrentOrganization, isSubscriptionUsable, type CurrentOrganization } from '@/lib/pos';
 import { localizedStatus, posText } from '@/lib/pos-i18n';
 import { getOwnerDashboard } from '@/lib/pos-api';
@@ -88,6 +89,7 @@ export default function OwnerDashboard() {
           </div>
         </section>
       </div>
+      {usable && <OfflineBillingSetup organization={org} portal="owner" />}
     </OwnerShell>
   );
 }

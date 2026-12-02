@@ -4,9 +4,9 @@ import { useEffect, useRef, useState } from 'react';
 import type { IScannerControls } from '@zxing/browser';
 import { uiText, usePosLanguage } from '@/lib/pos-language';
 
-type Props = { onScan: (code: string) => void | Promise<void>; hindi?: boolean; disabled?: boolean; label?: string };
+type Props = { onScan: (code: string) => void | Promise<void>; hindi?: boolean; disabled?: boolean; label?: string; triggerClassName?: string };
 
-export default function CameraBarcodeScanner({ onScan, hindi = false, disabled = false, label }: Props) {
+export default function CameraBarcodeScanner({ onScan, disabled = false, label, triggerClassName = 'btn' }: Props) {
   const language=usePosLanguage();
   const tr=(en:string,hi:string,hinglish:string)=>uiText(language,en,hi,hinglish);
   const [open, setOpen] = useState(false);
@@ -82,15 +82,15 @@ export default function CameraBarcodeScanner({ onScan, hindi = false, disabled =
   }, [open, facing, language]);
 
   return <>
-    <button ref={trigger} type="button" className="btn" disabled={disabled || busy} onClick={() => { setManual(''); setOpen(true); }}>{busy ? (tr('Looking up…','ढूँढ रहे हैं…','Dhoondh rahe hain…')) : label || (tr('Scan barcode','बारकोड स्कैन करें','Camera se barcode scan'))}</button>
-    {!open && error && <span role="alert" style={{ color: '#b42318', display: 'block' }}>{error}</span>}
+    <button ref={trigger} type="button" className={triggerClassName} aria-haspopup="dialog" aria-expanded={open} disabled={disabled || busy} onClick={() => { setManual(''); setOpen(true); }}>{busy ? tr('Looking up…','ढूँढ रहे हैं…','Dhoondh rahe hain…') : label || tr('Scan barcode','बारकोड स्कैन करें','Camera se barcode scan')}</button>
+    {!open && error && <div role="alert" className="form-error barcode-scan-feedback">{error}</div>}
     {open && <div role="presentation" style={{ position: 'fixed', inset: 0, zIndex: 5000, background: '#091426b8', display: 'grid', placeItems: 'center', padding: 16 }} onClick={event => { if (event.target === event.currentTarget) close(); }}>
       <section role="dialog" aria-modal="true" aria-label={tr('Scan product barcode','सामान का बारकोड स्कैन करें','Barcode scan karein')} style={{ width: 'min(100%, 520px)', maxHeight: '95dvh', overflow: 'auto', background: 'white', color: '#172033', padding: 20, borderRadius: 20, display: 'grid', gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}><h2 style={{ margin: 0 }}>{tr('Scan product barcode','सामान का बारकोड स्कैन करें','Barcode scan karein')}</h2><button autoFocus className="btn" type="button" onClick={close}>{tr('Close','बंद करें','Band karein')}</button></div>
         <p style={{ margin: 0 }}>{tr('Hold the product barcode steady in good light. The code is read on this device.','अच्छी रोशनी में सामान का बारकोड स्थिर रखें। कोड इसी डिवाइस पर पढ़ा जाता है।','Barcode ko camera ke saamne seedha rakhein. Roshni achhi honi chahiye.')}</p>
         <video ref={video} muted autoPlay playsInline style={{ width: '100%', minHeight: 160, maxHeight: '40dvh', objectFit: 'contain', background: '#101827', borderRadius: 12 }} />
         <button type="button" className="btn" onClick={() => setFacing(value => value === 'environment' ? 'user' : 'environment')}>{tr('Switch camera','कैमरा बदलें','Camera badlein')}</button>
-        {error && <p role="alert" style={{ color: '#b42318', margin: 0 }}>{error}</p>}
+        {error && <div role="alert" className="form-error barcode-scan-feedback">{error}</div>}
         <label>{tr('Or enter barcode / SKU','या बारकोड / SKU लिखें','Ya barcode / SKU likhein')}<input className="input" aria-label={tr('Barcode or SKU','बारकोड या SKU','Barcode ya SKU')} value={manual} maxLength={80} onChange={event => setManual(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); void submit(manual); } }} autoComplete="off" /></label>
         <button type="button" className="btn btn-primary" disabled={!manual.trim()} onClick={() => void submit(manual)}>{tr('Use this code','यह कोड चुनें','Is code ko use karein')}</button>
       </section>

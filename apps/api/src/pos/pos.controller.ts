@@ -163,7 +163,7 @@ export class PosController {
   @Get('invoices/by-client/:clientId')
   async invoiceByClient(@Req() request:PosRequest,@Param('clientId') clientId:string){
     if(!/^[0-9a-f-]{36}$/i.test(clientId))throw new BadRequestException('Invalid client invoice ID');
-    const result=await this.database.execute('SELECT id,invoice_number,grand_total FROM invoices WHERE organization_id = ? AND client_invoice_id = ? LIMIT 1',[request.organizationId!,clientId]);
+    const result=await this.database.execute('SELECT id,invoice_number,grand_total,service_charge,service_charge_tax_rate FROM invoices WHERE organization_id = ? AND client_invoice_id = ? LIMIT 1',[request.organizationId!,clientId]);
     return {success:true,data:result.rows[0]??null};
   }
 

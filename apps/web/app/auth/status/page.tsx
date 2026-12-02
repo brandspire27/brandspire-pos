@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { onAuthStateChanged } from 'firebase/auth';
-import { authenticatedApiRequest, getFirebaseAuth } from '@/lib/firebase';
+import { ApiRequestError, authenticatedApiRequest, getFirebaseAuth } from '@/lib/firebase';
 import {
   createInstallationCheckout,
   installationPackageName,
@@ -12,6 +12,15 @@ import {
   type InstallationApplication
 } from '@/lib/installation-api';
 import { ensureCashfreeCheckout } from '@/lib/subscription-api';
+
+function statusError(reason: unknown, fallback: string) {
+  const code = typeof reason === 'object' && reason !== null && 'code' in reason ? reason.code : '';
+  if (code === 'auth/network-request-failed' || reason instanceof TypeError && /network request failed|failed to fetch|networkerror|load failed/i.test(reason.message)) return 'Connection interrupted. Check your internet connection and refresh this page.';
+  if (code === 'auth/too-many-requests') return 'There have been too many attempts. Wait a few minutes, then refresh this page.';
+  if (code === 'auth/user-token-expired' || code === 'auth/invalid-user-token') return 'Please sign in again to check your application and payment status.';
+  if (reason instanceof ApiRequestError) return reason.message;
+  return fallback;
+}
 
 function ApplicationStatusPageContent() {
   const searchParams = useSearchParams();
@@ -31,7 +40,9 @@ function ApplicationStatusPageContent() {
   }, []);
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(getFirebaseAuth(), async user => {
+    let unsubscribe = () => {};
+    try {
+      unsubscribe = onAuthStateChanged(getFirebaseAuth(), async user => {
       if (!user) {
         setNotLoggedIn(true);
         setLoading(false);
@@ -50,16 +61,20 @@ function ApplicationStatusPageContent() {
                 : 'Payment is not confirmed yet. Check the payment status or retry checkout below.');
             if (result.data.verified) window.history.replaceState({}, '', window.location.pathname);
           } catch (reason) {
-            setError(reason instanceof Error ? reason.message : 'Could not verify installation payment.');
+            setError(`${statusError(reason, 'We could not confirm the payment yet. Refresh this page to check again.')} If you were charged, check payment status before paying again.`);
           }
           await refreshApplication();
         }
       } catch (reason) {
-        setError(reason instanceof Error ? reason.message : 'Could not load your application status.');
+        setError(statusError(reason, 'We could not load your application status. Refresh this page to try again.'));
       } finally {
         setLoading(false);
       }
-    });
+      });
+    } catch (reason) {
+      setError(statusError(reason, 'We could not open application status. Please refresh and try again.'));
+      setLoading(false);
+    }
     return unsubscribe;
   }, [installationOrderId, refreshApplication]);
 
@@ -82,7 +97,7 @@ function ApplicationStatusPageContent() {
         redirectTarget: '_self'
       });
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Could not start Cashfree checkout.');
+      setError(`${statusError(reason, 'The payment page could not open. Please try again in a moment.')} Your application is saved. If you were charged, check payment status before paying again.`);
     } finally {
       setPaymentWorking(false);
     }
@@ -143,9 +158,9 @@ function ApplicationStatusPageContent() {
         ) : (
           <>
             {error && <div className="form-error" role="alert">{error}</div>}
-            <h1 style={{ marginTop: 30 }}>No application found</h1>
-            <p className="muted">We could not find an Owner application for this account.</p>
-            <div style={{ marginTop: 22 }}><Link className="btn" href="/auth/signup">Create Application</Link></div>
+            <h1 style={{ marginTop: 30 }}>{error ? 'Status temporarily unavailable' : 'No application found'}</h1>
+            <p className="muted">{error ? 'Please refresh to check your application again.' : 'We could not find an Owner application for this account.'}</p>
+            <div style={{ marginTop: 22 }}>{error ? <button className="btn" onClick={() => window.location.reload()}>Try again</button> : <Link className="btn" href="/auth/signup">Create Application</Link>}</div>
           </>
         )}
       </section>

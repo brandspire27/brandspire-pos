@@ -25,22 +25,70 @@ export async function getFirebaseIdToken() {
   return user ? user.getIdToken() : null;
 }
 
-export async function authenticatedApiRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  const token = await getFirebaseIdToken();
-  if (!token) throw new Error('Your session has expired. Please log in again.');
-  const base = (process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001').replace(/\/$/, '');
-  const response = await fetch(`${base}/api${path}`, {
-    ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-      ...(init?.headers ?? {})
+export class ApiRequestError extends Error {
+  constructor(public readonly status: number, detail: unknown = null) {
+    super(apiErrorMessage(status, detail));
+  }
+}
+
+function apiErrorMessage(status: number, detail: unknown) {
+  const first = Array.isArray(detail) ? detail[0] : detail;
+  const message = typeof first === 'string' ? first.trim() : '';
+
+  if (status === 401) return 'Your session has expired. Please log in again.';
+  if (status === 429) return 'Too many requests. Wait a moment and try again.';
+  if (status === 408 || status === 504) return 'The request took too long. Check your connection and try again.';
+  if (status >= 500) {
+    if (/^Successful (?:installation )?payment is not confirmed yet\./i.test(message)) {
+      return 'Payment confirmation is still pending. Check the payment status again before paying.';
     }
-  });
+    return 'The service is temporarily unavailable. Please try again in a moment.';
+  }
+  if (status === 404 && /^(?:404\b|Not Found\.?$|Cannot (?:GET|POST|PUT|PATCH|DELETE)\b)/i.test(message)) {
+    return 'This page or action is unavailable. Reopen the page and try again.';
+  }
+
+  // Keep business rules the user can act on, while removing deployment details.
+  const customerMessage = message.split(/\s*Backend settings:/i)[0];
+  if (!customerMessage || /firebase|\bauth\/|\b(?:NEXT_PUBLIC|CASHFREE|API_PUBLIC|AI_PROVIDER|GROQ)_[A-Z_]+\b|sqlite|sqlstate|\bECONN\w+\b|\bENOTFOUND\b|^Public backend URL is missing|\n\s*at\s/im.test(customerMessage)) {
+    return 'We couldn’t complete this action. Please try again.';
+  }
+  return customerMessage.replace(/Free-form AI is not configured\./i, 'Online assistance is unavailable right now.');
+}
+
+export async function authenticatedApiRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  let token: string | null;
+  try {
+    token = await getFirebaseIdToken();
+  } catch (error) {
+    const code = error instanceof Object && 'code' in error ? error.code : '';
+    if (code === 'auth/network-request-failed') {
+      throw new TypeError('Network request failed. Check your internet connection and try again.');
+    }
+    if (code === 'auth/user-token-expired' || code === 'auth/invalid-user-token' || code === 'auth/user-disabled') {
+      throw new ApiRequestError(401);
+    }
+    throw new Error('We couldn’t verify your sign-in. Please try again in a moment.');
+  }
+  if (!token) throw new ApiRequestError(401);
+  const base = (process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001').replace(/\/$/, '');
+  let response: Response;
+  try {
+    response = await fetch(`${base}/api${path}`, {
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        ...(init?.headers ?? {})
+      }
+    });
+  } catch (error) {
+    if (init?.signal?.aborted) throw error;
+    throw new TypeError('Network request failed. Check your internet connection and try again.');
+  }
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const message = body?.message ?? body?.error?.message ?? 'Brandspire POS request failed';
-    throw Object.assign(new Error(Array.isArray(message) ? message[0] : message), { status: response.status });
+    throw new ApiRequestError(response.status, body?.message ?? body?.error?.message);
   }
   return body as T;
 }

@@ -1,6 +1,6 @@
 import 'fake-indexeddb/auto';
 import assert from 'node:assert/strict';
-import {pendingBills,pendingBill,queueBill,archivePendingBill,archivedBills,restoreArchivedBill,removePendingBill} from '../src/lib/offline-bill.ts';
+import {pendingBills,pendingBill,queueBill,archivePendingBill,archivedBills,restoreArchivedBill,removePendingBill,validateOfflineBillInput} from '../src/lib/offline-bill.ts';
 import {billingQuantity} from '../src/lib/billing-quantity.ts';
 globalThis.window=new EventTarget();
 const row={key:'user-a:shop-a',id:'request-1',createdAt:1,input:{clientInvoiceId:'request-1',paymentMethod:'CASH'},lines:[{name:'Rice',quantity:0.5}]};
@@ -27,6 +27,25 @@ assert.equal(concurrent.filter(x=>x.status==='fulfilled').length,2);
 assert.equal(concurrent.filter(x=>x.status==='rejected').length,0);
 await removePendingBill(row.key,row.id);
 await removePendingBill(row.key,'request-2');
+// A charge must survive save/reload, archive/restore, and the exact sync input.
+const charged={...row,id:'charged-request',input:{clientInvoiceId:'charged-request',paymentMethod:'CASH',serviceCharge:125.50,serviceChargeTaxRate:18}};
+await queueBill(charged);
+assert.deepEqual((await pendingBill(row.key)).input,charged.input);
+await archivePendingBill(row.key,charged.id);
+assert.deepEqual((await archivedBills(row.key))[0].input,charged.input);
+await restoreArchivedBill(row.key,charged.id);
+const restoredCharge=await pendingBill(row.key);
+assert.deepEqual(validateOfflineBillInput(restoredCharge.input),charged.input,'sync forwards the complete original charge and GST rate');
+await removePendingBill(row.key,charged.id);
+assert.equal(validateOfflineBillInput(row.input),row.input,'legacy input without a charge stays unchanged');
+for(const input of [
+  {serviceCharge:-1},{serviceCharge:NaN},{serviceCharge:Infinity},{serviceCharge:1e20},{serviceCharge:'20'},{serviceCharge:null},
+  {serviceCharge:20,serviceChargeTaxRate:-1},{serviceCharge:20,serviceChargeTaxRate:101},{serviceCharge:20,serviceChargeTaxRate:NaN},{serviceCharge:20,serviceChargeTaxRate:'18'}
+]){
+  assert.throws(()=>validateOfflineBillInput(input),/Service charge/);
+  await assert.rejects(queueBill({...row,id:'invalid-charge',input}),/Service charge/);
+}
+assert.equal((await pendingBills(row.key)).length,0,'invalid service charges never enter the queue');
 const sale=id=>({...row,id,input:{clientInvoiceId:id,items:[{productId:'rice',quantity:0.75}]}});
 const stockRace=await Promise.allSettled([queueBill(sale('stock-1'),{rice:1}),queueBill(sale('stock-2'),{rice:1})]);
 assert.equal(stockRace.filter(x=>x.status==='fulfilled').length,1);
@@ -37,4 +56,4 @@ assert.equal((await pendingBills('user-b:shop-a')).length,1);
 assert.equal(billingQuantity(0.5,10),0.5);
 assert.equal(billingQuantity(1,0.25),0.25);
 for(const value of [0,-1,NaN,Infinity])assert.equal(billingQuantity(value,10),null);
-console.log(`Offline store tests passed: v${legacyVersion} upgrade, account scope, duplicate preservation, archive/restore, multiple bills, concurrent stock reservation and fractional quantities. Simulated IndexedDB; physical restart testing remains separate.`);
+console.log(`Offline store tests passed: v${legacyVersion} upgrade, account scope, duplicate preservation, archive/restore, multiple bills, concurrent stock reservation fractional quantities, and service-charge persistence/validation. Simulated IndexedDB; physical restart testing remains separate.`);

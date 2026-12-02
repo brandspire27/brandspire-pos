@@ -60,7 +60,7 @@ export function removeCustomer(id: string) {
 }
 
 export function getBillingPolicy() {
-  return authenticatedApiRequest<PosResponse<{ allowStaffDiscount: boolean; staffDiscountLimit: number; defaultPayment: string }>>('/pos/billing-policy');
+  return authenticatedApiRequest<PosResponse<{ allowStaffDiscount: boolean; staffDiscountLimit: number; defaultPayment: string; serviceCharges?: boolean }>>('/pos/billing-policy');
 }
 
 export function getOrganizationSettings() {
@@ -82,10 +82,23 @@ export function listInvoices(options: { due?: boolean; query?: string; limit?: n
   return authenticatedApiRequest<PosResponse<Record<string, unknown>[]>>(`/pos/invoices?${params}`);
 }
 
-export function createInvoice(input: Record<string, unknown>) {
-  return authenticatedApiRequest<PosResponse<{ invoice_id: string; invoice_number: string; grand_total: number }>>(
+export function assertInvoiceCharges(input: Record<string,unknown>, invoice: Record<string,unknown>) {
+  if(Number(input.serviceCharge??0)<=0)return;
+  const expected=Math.round(Number(input.serviceCharge)*100)/100;
+  if(!Number.isFinite(Number(invoice.service_charge))||Math.abs(Number(invoice.service_charge)-expected)>0.00001||!Number.isFinite(Number(invoice.service_charge_tax_rate))||Math.abs(Number(invoice.service_charge_tax_rate)-Number(input.serviceChargeTaxRate??0))>0.00001)
+    throw new Error('The saved invoice needs a service-charge review. Your draft is kept safely; check the invoice before starting another bill.');
+}
+
+export async function createInvoice(input: Record<string, unknown>) {
+  if (Number(input.serviceCharge ?? 0) > 0) {
+    const policy = await getBillingPolicy();
+    if (!policy.data.serviceCharges) throw new Error('Service charges are not available yet. Refresh and try again; the bill has not been saved.');
+  }
+  const result = await authenticatedApiRequest<PosResponse<{ invoice_id: string; invoice_number: string; grand_total: number; service_charge?:number; service_charge_tax_rate?:number }>>(
     '/pos/invoices', { method: 'POST', body: JSON.stringify(input) }
   );
+  assertInvoiceCharges(input,result.data);
+  return result;
 }
 
 export function getInvoiceDetail(id: string) {

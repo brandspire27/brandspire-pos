@@ -30,6 +30,10 @@ const SPEED_KEY='bsp.sc03.speed';
 const DEVICE_KEY='bsp.sc03.device';
 let rememberedDevice: Device | undefined;
 
+export function supportsSc03Printing(): boolean {
+  return typeof navigator !== 'undefined' && typeof (navigator as Navigator & { bluetooth?: Bluetooth }).bluetooth?.requestDevice === 'function';
+}
+
 export function getSc03Speed(): Sc03Speed {
   try { return localStorage.getItem(SPEED_KEY)==='compatible'?'compatible':'balanced'; } catch { return 'balanced'; }
 }

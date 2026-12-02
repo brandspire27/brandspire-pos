@@ -3,6 +3,7 @@ export type BillingRecovery = {
   version: 1; savedAt: number; cart: unknown[]; customerId: string;
   customerDetails?: { name: string; phone: string };
   discountType: 'PERCENT' | 'FLAT'; discountValue: string;
+  serviceCharge?: string; serviceChargeTaxRate?: string;
   paymentMethod: string; amountPaid: string;
   pendingInvoice: {fingerprint:string;id:string} | null;
 };

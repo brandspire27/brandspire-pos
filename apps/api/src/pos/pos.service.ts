@@ -5,6 +5,10 @@ import { once } from './operation';
 import { TursoService } from '../database/turso.service';
 
 const optionalText = z.string().trim().max(500).optional().nullable();
+const roundMoney = (value: number) => Math.round(value * 100) / 100;
+const serviceChargeInput = z.number().finite().min(0)
+  .refine(value => Number.isSafeInteger(Math.round(value * 100)), 'Service charge is too large')
+  .transform(roundMoney).default(0);
 const customerInput = z.object({
   id: z.string().uuid().optional(),
   name: z.string().trim().min(1).max(160),
@@ -36,6 +40,8 @@ const invoiceInput = z.object({
   items: z.array(z.object({ productId: z.string().uuid(), quantity: z.number().positive(), expectedPrice: z.number().min(0).optional(), expectedTax: z.number().min(0).max(100).optional(), expectedInclusive: z.boolean().optional() })).min(1).max(500),
   discountType: z.enum(['PERCENT', 'FLAT']).default('PERCENT'),
   discountValue: z.number().min(0).default(0),
+  serviceCharge: serviceChargeInput,
+  serviceChargeTaxRate: z.number().finite().min(0).max(100).default(0),
   paymentMethod: z.enum(['CASH', 'UPI', 'CARD', 'CREDIT', 'OTHER']).default('CASH'),
   amountPaid: z.number().min(0).nullable().optional(),
   clientInvoiceId: z.string().uuid().optional()
@@ -243,10 +249,14 @@ export class PosService {
 
   async billingPolicy(organizationId: string) {
     const settings = await this.settings(organizationId);
+    const invoiceColumns = await this.database.execute('PRAGMA table_info(invoices)');
+    const hasServiceCharges = ['service_charge', 'service_charge_tax_rate', 'service_charge_cgst', 'service_charge_sgst', 'service_charge_igst']
+      .every(name => invoiceColumns.rows.some(column => column.name === name));
     return {
       allowStaffDiscount: Number(settings.allow_staff_discount) === 1,
       staffDiscountLimit: Number(settings.staff_discount_limit ?? 0),
-      defaultPayment: String(settings.default_payment_method ?? 'CASH')
+      defaultPayment: String(settings.default_payment_method ?? 'CASH'),
+      serviceCharges: hasServiceCharges
     };
   }
 
@@ -255,7 +265,9 @@ export class PosService {
     const search = input.query?.trim() ?? '';
     const result = await this.database.execute(
       `SELECT i.id, i.invoice_number, i.customer_id, i.status, i.payment_status, i.payment_method,
-        i.subtotal, i.discount_amount, i.taxable_amount, i.cgst, i.sgst, i.igst, i.grand_total,
+        i.subtotal, i.discount_amount, i.service_charge, i.service_charge_tax_rate,
+        i.service_charge_cgst, i.service_charge_sgst, i.service_charge_igst,
+        i.taxable_amount, i.cgst, i.sgst, i.igst, i.grand_total,
         i.amount_paid, i.amount_due, i.invoice_date, i.created_at, c.name AS customer_name,
         c.phone AS customer_phone
        FROM invoices i LEFT JOIN customers c ON c.id = i.customer_id AND c.organization_id = i.organization_id
@@ -273,12 +285,13 @@ export class PosService {
     const value = parsed.data;
     const clientId = value.clientInvoiceId ?? randomUUID();
     const existing = await this.database.execute(
-      `SELECT id, invoice_number, grand_total FROM invoices WHERE organization_id = ? AND client_invoice_id = ? LIMIT 1`,
+      `SELECT id, invoice_number, grand_total, service_charge, service_charge_tax_rate FROM invoices WHERE organization_id = ? AND client_invoice_id = ? LIMIT 1`,
       [organizationId, clientId]
     );
     if (existing.rows.length) {
-      const row = existing.rows[0] as unknown as { id: string; invoice_number: string; grand_total: number };
-      return { invoice_id: row.id, invoice_number: row.invoice_number, grand_total: row.grand_total };
+      const row = existing.rows[0];
+      return { invoice_id: row.id, invoice_number: row.invoice_number, grand_total: row.grand_total,
+        service_charge: row.service_charge, service_charge_tax_rate: row.service_charge_tax_rate };
     }
     if (value.customerId && value.customerDetails) {
       throw new BadRequestException('Select a saved customer or enter new customer details, not both');
@@ -352,8 +365,12 @@ export class PosService {
       : Math.min(value.discountValue, subtotal);
     const afterDiscount = Math.max(subtotal - discountAmount, 0);
     const taxFactor = subtotal > 0 ? afterDiscount / subtotal : 1;
-    const taxableAmount = afterDiscount;
-    const taxAmount = lines.reduce((sum, line) => sum + line.tax, 0) * taxFactor;
+    // The optional flat charge is added after the item discount, with its own chosen tax rate.
+    const serviceCharge = value.serviceCharge;
+    const serviceChargeTaxRate = serviceCharge > 0 ? value.serviceChargeTaxRate : 0;
+    const serviceChargeTax = serviceCharge * serviceChargeTaxRate / 100;
+    const taxableAmount = afterDiscount + serviceCharge;
+    const taxAmount = lines.reduce((sum, line) => sum + line.tax, 0) * taxFactor + serviceChargeTax;
     const orgInfo = await this.database.execute(`SELECT state FROM organizations WHERE id = ?`, [organizationId]);
     const orgState = String((orgInfo.rows[0] as { state?: string } | undefined)?.state ?? '').toLowerCase();
     const customerState = String(resolvedCustomerState ?? orgState).toLowerCase();
@@ -361,7 +378,11 @@ export class PosService {
     const cgst = interstate ? 0 : taxAmount / 2;
     const sgst = interstate ? 0 : taxAmount / 2;
     const igst = interstate ? taxAmount : 0;
+    const serviceChargeCgst = interstate ? 0 : serviceChargeTax / 2;
+    const serviceChargeSgst = interstate ? 0 : serviceChargeTax / 2;
+    const serviceChargeIgst = interstate ? serviceChargeTax : 0;
     const grandTotal = Math.max(0, Math.round((taxableAmount + taxAmount) * 100) / 100);
+    if (!Number.isSafeInteger(Math.round(grandTotal * 100))) throw new BadRequestException('Bill total is too large');
     const requestedPaid = value.amountPaid ?? (value.paymentMethod === 'CREDIT' ? 0 : grandTotal);
     if (requestedPaid > grandTotal) throw new BadRequestException('Amount paid cannot exceed the bill total');
     const amountPaid = Math.round(requestedPaid * 100) / 100;
@@ -387,13 +408,15 @@ export class PosService {
       await tx.execute({
         sql: `INSERT INTO invoices(id, organization_id, customer_id, invoice_number, client_invoice_id, created_by, created_by_role,
           status, payment_status, payment_method, subtotal, discount_type, discount_value, discount_amount, taxable_amount,
-          cgst, sgst, igst, grand_total, amount_paid, amount_due, invoice_date)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          cgst, sgst, igst, grand_total, amount_paid, amount_due, invoice_date,
+          service_charge, service_charge_tax_rate, service_charge_cgst, service_charge_sgst, service_charge_igst)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         args: [invoiceId, organizationId, customerId, invoiceNumber, clientId, userId, role,
           amountDue === 0 ? 'PAID' : amountPaid > 0 ? 'PARTIALLY_PAID' : 'PENDING',
           amountDue === 0 ? 'PAID' : amountPaid > 0 ? 'PARTIALLY_PAID' : 'UNPAID',
           value.paymentMethod, subtotal, value.discountType, value.discountValue, discountAmount, taxableAmount,
-          cgst, sgst, igst, grandTotal, amountPaid, amountDue, invoiceDate]
+          cgst, sgst, igst, grandTotal, amountPaid, amountDue, invoiceDate,
+          serviceCharge, serviceChargeTaxRate, serviceChargeCgst, serviceChargeSgst, serviceChargeIgst]
         });
         for (const line of lines) {
           const tax = line.tax * taxFactor;
@@ -440,14 +463,16 @@ export class PosService {
       });
     } catch (error) {
       const duplicate = await this.database.execute(
-        `SELECT id, invoice_number, grand_total FROM invoices WHERE organization_id = ? AND client_invoice_id = ? LIMIT 1`,
+        `SELECT id, invoice_number, grand_total, service_charge, service_charge_tax_rate FROM invoices WHERE organization_id = ? AND client_invoice_id = ? LIMIT 1`,
         [organizationId, clientId]
       );
-      const row = duplicate.rows[0] as unknown as { id: string; invoice_number: string; grand_total: number } | undefined;
-      if (row) return { invoice_id: row.id, invoice_number: row.invoice_number, grand_total: row.grand_total };
+      const row = duplicate.rows[0];
+      if (row) return { invoice_id: row.id, invoice_number: row.invoice_number, grand_total: row.grand_total,
+        service_charge: row.service_charge, service_charge_tax_rate: row.service_charge_tax_rate };
       throw error;
     }
-    return { invoice_id: invoiceId, invoice_number: invoiceNumber, grand_total: grandTotal };
+    return { invoice_id: invoiceId, invoice_number: invoiceNumber, grand_total: grandTotal,
+      service_charge: serviceCharge, service_charge_tax_rate: serviceChargeTaxRate };
   }
 
   async invoiceDetail(organizationId: string, invoiceId: string) {
@@ -502,7 +527,8 @@ export class PosService {
 
   async eligibleReturnInvoices(organizationId: string) {
     const result = await this.database.execute(
-      `SELECT i.id, i.invoice_number, i.grand_total, i.credited_amount, i.created_at, i.customer_id, c.name AS customer_name
+      `SELECT i.id, i.invoice_number, i.grand_total, i.credited_amount, i.service_charge, i.service_charge_tax_rate,
+        i.created_at, i.customer_id, c.name AS customer_name
        FROM invoices i LEFT JOIN customers c ON c.id = i.customer_id AND c.organization_id = i.organization_id
        WHERE i.organization_id = ? AND i.payment_status = 'PAID' AND i.amount_due = 0
        AND i.status NOT IN ('CANCELLED', 'REFUNDED') ORDER BY i.created_at DESC LIMIT 100`,
@@ -541,7 +567,9 @@ export class PosService {
     let total = 0, taxable = 0, cgst = 0, sgst = 0, igst = 0;
     return this.database.transaction(async (tx) => once(tx, organizationId, userId, 'issueCreditNote', invoiceId, input, async () => {
       const result = await tx.execute({
-        sql: `SELECT id, customer_id, grand_total, credited_amount, status, amount_due, payment_status FROM invoices WHERE id = ? AND organization_id = ? LIMIT 1`,
+        sql: `SELECT id, customer_id, grand_total, credited_amount, status, amount_due, payment_status,
+          service_charge, service_charge_tax_rate, service_charge_cgst, service_charge_sgst, service_charge_igst
+          FROM invoices WHERE id = ? AND organization_id = ? LIMIT 1`,
         args: [invoiceId, organizationId]
       });
       const invoice = result.rows[0] as unknown as DbRecord | undefined;
@@ -553,6 +581,13 @@ export class PosService {
         args: [organizationId, invoiceId]
       });
       const lineRows = invoiceItems.rows as unknown as Array<DbRecord>;
+      const priorReturns = await tx.execute({
+        sql: `SELECT cni.invoice_item_id, SUM(cni.quantity) AS returned FROM credit_note_items cni
+          JOIN credit_notes cn ON cn.id = cni.credit_note_id AND cn.organization_id = cni.organization_id
+          WHERE cn.organization_id = ? AND cn.invoice_id = ? AND cn.status = 'ISSUED' GROUP BY cni.invoice_item_id`,
+        args: [organizationId, invoiceId]
+      });
+      const returnedByItem = new Map(priorReturns.rows.map(row => [String(row.invoice_item_id), Number(row.returned)]));
       const counter = await tx.execute({ sql: `SELECT next_number FROM credit_note_counters WHERE organization_id = ? AND note_year = ?`, args: [organizationId, year] });
       const number = counter.rows.length ? Number((counter.rows[0] as unknown as DbRecord).next_number) : 1;
       await tx.execute({
@@ -565,13 +600,7 @@ export class PosService {
       for (const requested of parsed.data.items) {
         const row = lineRows.find((line) => line.id === requested.invoice_item_id);
         if (!row) throw new BadRequestException('Return item does not belong to this invoice');
-        const prior = await tx.execute({
-          sql: `SELECT COALESCE(SUM(cni.quantity), 0) AS returned FROM credit_note_items cni
-            JOIN credit_notes cn ON cn.id = cni.credit_note_id AND cn.organization_id = cni.organization_id AND cn.status = 'ISSUED'
-            WHERE cni.organization_id = ? AND cni.invoice_item_id = ?`,
-          args: [organizationId, requested.invoice_item_id]
-        });
-        const returned = Number((prior.rows[0] as unknown as DbRecord | undefined)?.returned ?? 0);
+        const returned = returnedByItem.get(String(row.id)) ?? 0;
         const original = Number(row.quantity);
         if (requested.quantity + returned > original + 1e-9) throw new BadRequestException('Return quantity exceeds remaining quantity');
         const fraction = requested.quantity / original;
@@ -581,11 +610,42 @@ export class PosService {
         selectedLines.push({ row, quantity: requested.quantity, returned, lineTotal, lineTaxable, lineCgst, lineSgst, lineIgst });
         total += lineTotal; taxable += lineTaxable; cgst += lineCgst; sgst += lineSgst; igst += lineIgst;
       }
+      const allReturned = lineRows.every(row => (returnedByItem.get(String(row.id)) ?? 0) +
+        (selectedLines.find(line => line.row.id === row.id)?.quantity ?? 0) >= Number(row.quantity) - 1e-9);
+      const originalGoodsTotal = lineRows.reduce((sum, row) => sum + Number(row.line_total), 0);
+      // Allocate the charge by returned goods value, or quantity when all goods were free/fully discounted.
+      const refundFraction = originalGoodsTotal > 0 ? total / originalGoodsTotal :
+        selectedLines.reduce((sum, line) => sum + line.quantity, 0) / lineRows.reduce((sum, row) => sum + Number(row.quantity), 0);
+      const priorCharges = await tx.execute({
+        sql: `SELECT COALESCE(SUM(service_charge), 0) AS service_charge,
+          COALESCE(SUM(service_charge_cgst), 0) AS service_charge_cgst,
+          COALESCE(SUM(service_charge_sgst), 0) AS service_charge_sgst,
+          COALESCE(SUM(service_charge_igst), 0) AS service_charge_igst
+          FROM credit_notes WHERE organization_id = ? AND invoice_id = ? AND status = 'ISSUED'`,
+        args: [organizationId, invoiceId]
+      });
+      const priorCharge = priorCharges.rows[0];
+      const refundableCharge = (key: string) => {
+        const original = Number(invoice[key] ?? 0);
+        const remaining = Math.max(0, original - Number(priorCharge[key] ?? 0));
+        return allReturned ? remaining : Math.min(remaining, original * refundFraction);
+      };
+      const serviceCharge = refundableCharge('service_charge');
+      const serviceChargeCgst = refundableCharge('service_charge_cgst');
+      const serviceChargeSgst = refundableCharge('service_charge_sgst');
+      const serviceChargeIgst = refundableCharge('service_charge_igst');
+      taxable += serviceCharge; cgst += serviceChargeCgst; sgst += serviceChargeSgst; igst += serviceChargeIgst;
+      total += serviceCharge + serviceChargeCgst + serviceChargeSgst + serviceChargeIgst;
+      const remainingTotal = roundMoney(Number(invoice.grand_total) - Number(invoice.credited_amount ?? 0));
+      total = allReturned ? remainingTotal : Math.min(roundMoney(total), remainingTotal);
       if (!(total > 0) || total + Number(invoice.credited_amount ?? 0) > Number(invoice.grand_total) + 0.01) throw new BadRequestException('Return amount exceeds remaining refundable total');
       await tx.execute({
-        sql: `INSERT INTO credit_notes(id, organization_id, invoice_id, customer_id, credit_note_number, reason, refund_method, taxable_amount, cgst, sgst, igst, total_amount, created_by)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        args: [noteId, organizationId, invoiceId, invoice.customer_id == null ? null : String(invoice.customer_id), noteNumber, parsed.data.reason, parsed.data.refundMethod, taxable, cgst, sgst, igst, total, userId]
+        sql: `INSERT INTO credit_notes(id, organization_id, invoice_id, customer_id, credit_note_number, reason, refund_method,
+          taxable_amount, cgst, sgst, igst, total_amount, created_by,
+          service_charge, service_charge_tax_rate, service_charge_cgst, service_charge_sgst, service_charge_igst)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        args: [noteId, organizationId, invoiceId, invoice.customer_id == null ? null : String(invoice.customer_id), noteNumber, parsed.data.reason, parsed.data.refundMethod,
+          taxable, cgst, sgst, igst, total, userId, serviceCharge, Number(invoice.service_charge_tax_rate), serviceChargeCgst, serviceChargeSgst, serviceChargeIgst]
       });
       for (const line of selectedLines) {
         const unitCredit = Number(line.row.line_total) / Number(line.row.quantity);
@@ -614,14 +674,15 @@ export class PosService {
           VALUES (?, ?, ?, ?, ?, 'CAPTURED', 'REFUND', ?, ?)`,
         args: [randomUUID(), organizationId, invoiceId, total, parsed.data.refundMethod, noteNumber, userId]
       });
-      const creditedTotal = Number(invoice.credited_amount ?? 0) + total;
+      const creditedTotal = roundMoney(Number(invoice.credited_amount ?? 0) + total);
       await tx.execute({
         sql: `UPDATE invoices SET credited_amount = ?, status = CASE WHEN ? >= grand_total - 0.01 THEN 'REFUNDED' ELSE status END,
           payment_status = CASE WHEN ? >= grand_total - 0.01 THEN 'REFUNDED' ELSE payment_status END,
           updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND organization_id = ?`,
         args: [creditedTotal, creditedTotal, creditedTotal, invoiceId, organizationId]
       });
-    return { credit_note_number: noteNumber, total_amount: total };
+    return { credit_note_number: noteNumber, total_amount: total, service_charge: serviceCharge,
+      service_charge_tax: serviceChargeCgst + serviceChargeSgst + serviceChargeIgst };
     }));
   }
 
@@ -784,7 +845,11 @@ export class PosService {
     const args = [organizationId, from, to];
     const [result, rates] = await Promise.all([
       this.database.execute(`SELECT COALESCE(SUM(bill_count),0) AS invoiceCount, COALESCE(SUM(gross),0) AS grossSales, COALESCE(SUM(taxable),0) AS taxableSales, COALESCE(SUM(cgst),0) AS cgst, COALESCE(SUM(sgst),0) AS sgst, COALESCE(SUM(igst),0) AS igst FROM pos_sales_events WHERE organization_id = ? AND event_date >= ? AND event_date <= ?`, args),
-      this.database.execute(`SELECT rate, SUM(taxable) AS taxable, SUM(cgst) AS cgst, SUM(sgst) AS sgst, SUM(igst) AS igst, SUM(cgst + sgst + igst) AS totalTax, SUM(gross) AS gross FROM pos_sales_line_events WHERE organization_id = ? AND event_date >= ? AND event_date <= ? GROUP BY rate ORDER BY rate`, args)
+      this.database.execute(`SELECT rate, SUM(taxable) AS taxable, SUM(cgst) AS cgst, SUM(sgst) AS sgst, SUM(igst) AS igst,
+        SUM(cgst + sgst + igst) AS totalTax, SUM(gross) AS gross FROM (
+          SELECT organization_id, event_date, rate, taxable, cgst, sgst, igst, gross FROM pos_sales_line_events
+          UNION ALL SELECT organization_id, event_date, rate, taxable, cgst, sgst, igst, gross FROM pos_service_charge_events
+        ) WHERE organization_id = ? AND event_date >= ? AND event_date <= ? GROUP BY rate ORDER BY rate`, args)
     ]);
     const row = result.rows[0];
     return { summary: { invoiceCount: Number(row.invoiceCount), grossSales: Number(row.grossSales), taxableSales: Number(row.taxableSales), cgst: Number(row.cgst), sgst: Number(row.sgst), igst: Number(row.igst), totalTax: Number(row.cgst) + Number(row.sgst) + Number(row.igst) }, rateBreakdown: rates.rows };

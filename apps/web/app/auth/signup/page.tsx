@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { FormEvent, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { createUserWithEmailAndPassword, signInWithEmailAndPassword, sendEmailVerification, updateProfile } from 'firebase/auth';
-import { authenticatedApiRequest, getFirebaseAuth } from '@/lib/firebase';
+import { ApiRequestError, authenticatedApiRequest, getFirebaseAuth } from '@/lib/firebase';
 import { createInstallationCheckout, installationPackages, type InstallationPackageCode, type InstallationPaymentMethod } from '@/lib/installation-api';
 import { ensureCashfreeCheckout } from '@/lib/subscription-api';
 import PasswordInput from '@/components/auth/PasswordInput';
@@ -24,6 +24,7 @@ export default function SignupPage() {
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setLoading(true); setError(''); setPhoneError(''); setShowRecovery(false);
     let submitted = false;
+    let stage: 'account' | 'application' | 'verification' | 'payment' = 'account';
     const form = new FormData(event.currentTarget);
     if (form.get('terms') !== 'on') { setError('Please accept the Brandspire POS Terms & Conditions.'); setLoading(false); return; }
     const email = String(form.get('email') ?? '').trim();
@@ -56,6 +57,7 @@ export default function SignupPage() {
       });
       const ownerName = String(form.get('ownerName') ?? '').trim();
       await updateProfile(credential.user, { displayName: ownerName });
+      stage = 'application';
       await authenticatedApiRequest('/auth/owner-application', {
         method: 'POST',
         body: JSON.stringify({
@@ -75,8 +77,10 @@ export default function SignupPage() {
       });
       submitted = true;
       setApplicationSaved(true);
+      stage = 'verification';
       await sendEmailVerification(credential.user);
       if (paymentMethod === 'CASHFREE') {
+        stage = 'payment';
         const checkout = (await createInstallationCheckout()).data;
         if (checkout.alreadyPaid) {
           router.push('/auth/status?verify=1');
@@ -94,12 +98,27 @@ export default function SignupPage() {
       router.push('/auth/status?verify=1');
     } catch (reason) {
       const code = typeof reason === 'object' && reason !== null && 'code' in reason ? reason.code : '';
-      if (code === 'auth/invalid-credential' || code === 'auth/wrong-password') {
-        setError('The email and password could not be verified. If you already started signup, use your original password or reset it, then return here to finish your application.');
-        setShowRecovery(true);
+      let message: string;
+      if (['auth/invalid-credential', 'auth/invalid-login-credentials', 'auth/wrong-password', 'auth/user-not-found', 'auth/user-disabled'].includes(String(code))) {
+        message = 'The email and password could not be verified. If you already started signup, use your original password or reset it, then return here to finish your application.';
+        setShowRecovery(!submitted);
+      } else if (code === 'auth/weak-password' || code === 'auth/password-does-not-meet-requirements') {
+        message = 'Choose a stronger password with at least eight characters, then try again.';
+      } else if (code === 'auth/invalid-email') {
+        message = 'Enter a valid email address and try again.';
+      } else if (code === 'auth/network-request-failed' || reason instanceof TypeError && /network request failed|failed to fetch|networkerror|load failed/i.test(reason.message)) {
+        message = 'Connection interrupted. Check your internet connection and try again.';
+      } else if (code === 'auth/too-many-requests') {
+        message = 'There have been too many attempts. Wait a few minutes, then try again.';
+      } else if (reason instanceof ApiRequestError) {
+        message = reason.message; // The authenticated transport supplies safe API validation copy.
       } else {
-        setError(`${reason instanceof Error ? reason.message : 'Could not submit your application.'}${submitted ? ' Your application is saved; continue from application status to retry or check payment.' : ''}`);
+        message = stage === 'payment' ? 'The payment page could not open. Please try again from application status.'
+          : stage === 'verification' ? 'We could not send your verification email. Please check application status or contact Brandspire support.'
+          : stage === 'application' ? 'We could not submit your application. Please try again in a moment.'
+          : 'We could not set up your account. Please try again in a moment. If this continues, contact Brandspire support.';
       }
+      setError(`${message}${submitted ? ' Your application is saved; continue from application status to retry or check payment. If you were charged, check payment status before paying again.' : ''}`);
       setLoading(false);
     }
   }
@@ -112,7 +131,7 @@ export default function SignupPage() {
           <h1>Set up your business.</h1>
           <p>Tell us the basics. After review, the Brandspire Admin Team activates your approved trial or subscription timeline.</p>
         </div>
-        <form onSubmit={handleSubmit}>
+        <form onSubmit={handleSubmit} aria-busy={loading}>
           <div className="grid-2">
             <div className="field"><label htmlFor="ownerName">Owner name</label><input className="input" id="ownerName" name="ownerName" required minLength={2} /></div>
             <div className="field"><label htmlFor="businessName">Business name</label><input className="input" id="businessName" name="businessName" required minLength={2} /></div>
