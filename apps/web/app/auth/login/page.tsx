@@ -1,5 +1,6 @@
 'use client';
 
+import WorkspaceLogo from '@/components/pos/WorkspaceLogo';
 import Link from 'next/link';
 import { FormEvent, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
@@ -44,7 +45,7 @@ export default function LoginPage() {
     <main className="auth-wrap">
       <section className="card auth-card narrow">
         <div className="auth-head">
-          <div className="brand-lockup"><span className="brand-mark">BP</span><div className="brand-copy"><strong>Brandspire POS</strong><small>Secure workspace</small></div></div>
+          <div className="brand-lockup"><WorkspaceLogo/><div className="brand-copy"><strong>Brandspire POS</strong><small>Secure workspace</small></div></div>
           <h1>Welcome back.</h1>
           <p>Sign in once. Brandspire POS automatically takes you to the correct Admin, Owner or Staff workspace.</p>
         </div>

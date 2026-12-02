@@ -1,5 +1,6 @@
 'use client';
 
+import WorkspaceLogo from '@/components/pos/WorkspaceLogo';
 import Link from 'next/link';
 import { FormEvent, useState } from 'react';
 import { useRouter } from 'next/navigation';
@@ -127,7 +128,7 @@ export default function SignupPage() {
     <main className="auth-wrap">
       <section className="card auth-card">
         <div className="auth-head">
-          <div className="brand-lockup"><span className="brand-mark">BP</span><div className="brand-copy"><strong>Brandspire POS</strong><small>Owner application</small></div></div>
+          <div className="brand-lockup"><WorkspaceLogo/><div className="brand-copy"><strong>Brandspire POS</strong><small>Owner application</small></div></div>
           <h1>Set up your business.</h1>
           <p>Tell us the basics. After review, the Brandspire Admin Team activates your approved trial or subscription timeline.</p>
         </div>

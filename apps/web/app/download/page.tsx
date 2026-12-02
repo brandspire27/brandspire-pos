@@ -1,3 +1,4 @@
+import WorkspaceLogo from '@/components/pos/WorkspaceLogo';
 import Link from 'next/link';
 import InstallWebApp from '@/components/web-app/InstallWebApp';
 
@@ -8,7 +9,7 @@ export default function AppDownloadPage() {
     <div className="container">
       <header className="navbar">
         <Link className="brand-lockup" href="/">
-          <span className="brand-mark" aria-hidden="true">BP</span>
+          <WorkspaceLogo/>
           <div className="brand-copy"><strong>Brandspire POS</strong></div>
         </Link>
       </header>

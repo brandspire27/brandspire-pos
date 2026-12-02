@@ -1,5 +1,6 @@
 'use client';
 
+import WorkspaceLogo from '@/components/pos/WorkspaceLogo';
 import Link from 'next/link';
 import { FormEvent, useEffect, useState } from 'react';
 import { applyActionCode, confirmPasswordReset, verifyPasswordResetCode } from 'firebase/auth';
@@ -78,7 +79,7 @@ export default function ResetPasswordPage() {
     <main className="auth-wrap">
       <section className="card auth-card narrow">
         <div className="auth-head">
-          <div className="brand-lockup"><span className="brand-mark">BP</span><div className="brand-copy"><strong>Brandspire POS</strong><small>Password recovery</small></div></div>
+          <div className="brand-lockup"><WorkspaceLogo/><div className="brand-copy"><strong>Brandspire POS</strong><small>Password recovery</small></div></div>
           <h1>{verification ? 'Verify your email.' : 'Reset your password.'}</h1>
           <p>{verification ? 'Confirm your email address for your Brandspire POS account.' : 'Choose a new password for your Brandspire POS account.'}</p>
         </div>

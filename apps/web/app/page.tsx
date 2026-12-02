@@ -1,3 +1,4 @@
+import WorkspaceLogo from '@/components/pos/WorkspaceLogo';
 import Link from 'next/link';
 
 export default function HomePage() {
@@ -5,7 +6,7 @@ export default function HomePage() {
     <main className="shell">
       <header className="navbar">
         <div className="brand-lockup">
-          <span className="brand-mark">BP</span>
+          <WorkspaceLogo/>
           <div className="brand-copy"><strong>Brandspire POS</strong><small>A Brandspire Product</small></div>
         </div>
         <div className="nav-actions">

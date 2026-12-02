@@ -1,5 +1,6 @@
 'use client';
 
+import WorkspaceLogo from '@/components/pos/WorkspaceLogo';
 import { useEffect, useState } from 'react';
 import { getCachedOrganization } from '@/lib/pos';
 import { posText, type PosLanguage } from '@/lib/pos-i18n';
@@ -28,7 +29,7 @@ export default function WorkspaceLoader({ language, compact = false }: Props) {
 
   return <main className={`workspace-loader ${compact?'workspace-loader-compact':''}`} aria-live="polite" aria-busy="true">
     <div className="workspace-loader-card">
-      <div className="loader-brand-row"><span className="loader-brand-mark">BP</span><div><strong>Brandspire POS</strong><small>{t.preparingWorkspace}</small></div></div>
+      <div className="loader-brand-row"><WorkspaceLogo className="loader-brand-mark"/><div><strong>Brandspire POS</strong><small>{t.preparingWorkspace}</small></div></div>
       <div className="loader-progress"><span style={{width:`${25+step*25}%`}}/></div>
       <div className="loader-status"><span className="loader-dot"/>{steps[step]}</div>
     </div>

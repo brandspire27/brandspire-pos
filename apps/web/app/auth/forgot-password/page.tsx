@@ -1,5 +1,6 @@
 'use client';
 
+import WorkspaceLogo from '@/components/pos/WorkspaceLogo';
 import Link from 'next/link';
 import { FormEvent, useState } from 'react';
 import { getFirebaseAuth } from '@/lib/firebase';
@@ -36,7 +37,7 @@ export default function ForgotPasswordPage() {
     <main className="auth-wrap">
       <section className="card auth-card narrow">
         <div className="auth-head">
-          <div className="brand-lockup"><span className="brand-mark">BP</span><div className="brand-copy"><strong>Brandspire POS</strong><small>Password recovery</small></div></div>
+          <div className="brand-lockup"><WorkspaceLogo/><div className="brand-copy"><strong>Brandspire POS</strong><small>Password recovery</small></div></div>
           <h1>Forgot your password?</h1>
           <p>Enter the email address for your account and we’ll send you a password reset link.</p>
         </div>

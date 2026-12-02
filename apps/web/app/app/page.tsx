@@ -1,5 +1,6 @@
 'use client';
 
+import WorkspaceLogo from '@/components/pos/WorkspaceLogo';
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { getFirebaseAuth } from '@/lib/firebase';
@@ -32,7 +33,7 @@ export default function AppEntry() {
   return <main className="auth-wrap">
     <section className="card auth-card narrow">
       <div className="auth-head">
-        <span className="brand-mark" aria-hidden="true">BP</span>
+        <WorkspaceLogo/>
         <h1>Brandspire POS</h1>
         <p role="status">{failed ? 'Your workspace is taking longer to open.' : 'Opening your workspace…'}</p>
       </div>
