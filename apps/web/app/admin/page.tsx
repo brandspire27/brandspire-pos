@@ -3,6 +3,8 @@
 import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import WorkspaceLoader from '@/components/pos/WorkspaceLoader';
+import { withRequestDeadline } from '@/lib/request-deadline';
 import { getFirebaseAuth } from '@/lib/firebase';
 import { signOut } from 'firebase/auth';
 import { adminDate, adminMoney, adminRequest } from '@/lib/admin-api';
@@ -111,11 +113,14 @@ export default function AdminPage() {
     setLoading(true);
     setError('');
     try {
-      const [dashboardResponse, applicationResponse, installationDueResponse] = await Promise.all([
-        adminRequest<{ success: true; data: DashboardData }>('/dashboard'),
-        adminRequest<{ success: true; data: Application[] }>('/applications?status=PENDING'),
-        adminRequest<{ success: true; data: Application[] }>('/applications?status=INSTALLATION_DUE')
-      ]);
+      const [dashboardResponse, applicationResponse, installationDueResponse] = await withRequestDeadline(signal => Promise.all([
+        adminRequest<{ success: true; data: DashboardData }>('/dashboard', { signal }),
+        adminRequest<{ success: true; data: Application[] }>('/applications?status=PENDING', { signal }),
+        adminRequest<{ success: true; data: Application[] }>('/applications?status=INSTALLATION_DUE', { signal })
+      ]));
+      if (!dashboardResponse?.data || !Array.isArray(applicationResponse?.data) || !Array.isArray(installationDueResponse?.data)) {
+        throw new Error('Could not load the Admin workspace. Try again.');
+      }
       setDashboard(dashboardResponse.data);
       setApplications(applicationResponse.data ?? []);
       setInstallationDues(installationDueResponse.data ?? []);
@@ -195,7 +200,7 @@ export default function AdminPage() {
     router.push('/auth/login');
   }
 
-  if (loading) return <main className="admin-loading"><div className="admin-loading-card">Loading Brandspire Admin Control Center…</div></main>;
+  if (!dashboard) return <WorkspaceLoader failed={!loading} onRetry={() => void load()}/>;
 
   const metrics = dashboard?.metrics;
 
@@ -216,7 +221,7 @@ export default function AdminPage() {
       <section className="admin-content">
         <header className="admin-page-head">
           <div><span>BRANDSPIRE PLATFORM</span><h1>Admin Control Center</h1><p>Monitor tenants, access, billing health and operational risk from one place.</p></div>
-          <button className="btn btn-secondary" onClick={() => void load()}>Refresh</button>
+          <button className="btn btn-secondary" disabled={loading} onClick={() => void load()}>{loading ? 'Refreshing…' : 'Refresh'}</button>
         </header>
 
         {error && <div className="form-error admin-error">{error}</div>}

@@ -10,6 +10,8 @@ import OfflineBillingSetup from '@/components/pos/OfflineBillingSetup';
 import { formatINR, getCurrentOrganization, isSubscriptionUsable, type CurrentOrganization } from '@/lib/pos';
 import { localizedStatus, posText } from '@/lib/pos-i18n';
 import { getOwnerDashboard } from '@/lib/pos-api';
+import { uiText } from '@/lib/pos-language';
+import { withRequestDeadline } from '@/lib/request-deadline';
 
 type DashboardData = {
   todaySales: number;
@@ -22,33 +24,46 @@ type DashboardData = {
 export default function OwnerDashboard() {
   const router = useRouter();
   const [org, setOrg] = useState<CurrentOrganization | null>(null);
-  const [data, setData] = useState<DashboardData>({ todaySales: 0, todayBills: 0, lowStock: 0, outstanding: 0, recentInvoices: [] });
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const [workspaceFailed, setWorkspaceFailed] = useState(false);
+  const [workspaceAttempt, setWorkspaceAttempt] = useState(0);
+  const [data, setData] = useState<DashboardData | null>(null);
+  const [dashboardFailed, setDashboardFailed] = useState(false);
+  const [dashboardAttempt, setDashboardAttempt] = useState(0);
 
   useEffect(() => {
-    async function load() {
-      try {
-        const current = await getCurrentOrganization();
-        if (!current) { router.replace('/auth/login'); return; }
-        if (current.role !== 'OWNER') { router.replace('/staff'); return; }
-        setOrg(current);
+    let active = true;
+    void getCurrentOrganization().then(current => {
+      if (!active) return;
+      if (!current) { router.replace('/auth/login'); return; }
+      if (current.role !== 'OWNER') { router.replace('/staff'); return; }
+      setOrg(current);
+    }).catch(() => { if (active) setWorkspaceFailed(true); });
+    return () => { active = false; };
+  }, [router, workspaceAttempt]);
 
-        const start = new Date();
-        start.setHours(0, 0, 0, 0);
-        const response = await getOwnerDashboard(start.toISOString());
-        setData(response.data);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Could not load dashboard.');
-      } finally { setLoading(false); }
-    }
-    load();
-  }, [router]);
+  useEffect(() => {
+    if (!org) return;
+    let active = true;
+    const start = new Date();
+    start.setHours(0, 0, 0, 0);
+    void withRequestDeadline(signal => getOwnerDashboard(start.toISOString(), signal), 20_000).then(response => {
+      if (active) setData(response.data);
+    }).catch(() => {
+      if (active) setDashboardFailed(true);
+    });
+    return () => { active = false; };
+  }, [org, dashboardAttempt]);
 
-  if (!org) return <WorkspaceLoader />;
+  if (!org) return <WorkspaceLoader failed={workspaceFailed} onRetry={() => {
+    setWorkspaceFailed(false);
+    setWorkspaceAttempt(value => value + 1);
+  }}/>;
 
   const usable = isSubscriptionUsable(org.subscriptionStatus, org.endsAt);
   const t = posText(org.preferredLanguage);
+  const text = (en: string, hi: string, hinglish: string) => uiText(org.preferredLanguage, en, hi, hinglish);
+  const loading = !data && !dashboardFailed;
+  const unavailable = text('Unavailable', 'उपलब्ध नहीं', 'Available nahi');
 
   return (
     <OwnerShell businessName={org.organizationName} language={org.preferredLanguage}>
@@ -58,13 +73,16 @@ export default function OwnerDashboard() {
       </div>
 
       <SubscriptionBanner status={org.subscriptionStatus} endsAt={org.endsAt} adminMessage={org.adminMessage} language={org.preferredLanguage} />
-      {error && <div className="form-error">{error}</div>}
+      {dashboardFailed && <div className="form-error" role="alert">
+        <p>{text('Sales summary could not load. You can still use the workspace.', 'बिक्री का सारांश लोड नहीं हुआ। आप वर्कस्पेस उपयोग कर सकते हैं।', 'Sales summary load nahi hui. Workspace abhi bhi use kar sakte hain.')}</p>
+        <button className="btn" type="button" onClick={() => { setDashboardFailed(false); setDashboardAttempt(value => value + 1); }}>{text('Retry sales summary', 'बिक्री का सारांश फिर लोड करें', 'Sales summary dobara load karein')}</button>
+      </div>}
 
       <div className="metric-grid">
-        <article className="metric-card"><span>{t.todaySales}</span>{loading?<i className="skeleton-value"/>:<strong>{formatINR(data.todaySales)}</strong>}<small>{t.salesHint}</small></article>
-        <article className="metric-card"><span>{t.todayBills}</span>{loading?<i className="skeleton-value short"/>:<strong>{data.todayBills}</strong>}<small>{t.billsHint}</small></article>
-        <article className="metric-card"><span>{t.outstanding}</span>{loading?<i className="skeleton-value"/>:<strong>{formatINR(data.outstanding)}</strong>}<small>{t.duesHint}</small></article>
-        <article className="metric-card"><span>{t.lowStock}</span>{loading?<i className="skeleton-value short"/>:<strong>{data.lowStock}</strong>}<small>{t.stockHint}</small></article>
+        <article className="metric-card"><span>{t.todaySales}</span>{loading?<i className="skeleton-value"/>:<strong>{data ? formatINR(data.todaySales) : unavailable}</strong>}<small>{t.salesHint}</small></article>
+        <article className="metric-card"><span>{t.todayBills}</span>{loading?<i className="skeleton-value short"/>:<strong>{data?.todayBills ?? unavailable}</strong>}<small>{t.billsHint}</small></article>
+        <article className="metric-card"><span>{t.outstanding}</span>{loading?<i className="skeleton-value"/>:<strong>{data ? formatINR(data.outstanding) : unavailable}</strong>}<small>{t.duesHint}</small></article>
+        <article className="metric-card"><span>{t.lowStock}</span>{loading?<i className="skeleton-value short"/>:<strong>{data?.lowStock ?? unavailable}</strong>}<small>{t.stockHint}</small></article>
       </div>
 
       <div className="owner-grid-2">
@@ -80,7 +98,7 @@ export default function OwnerDashboard() {
         <section className="card pos-panel">
           <div className="panel-head"><div><span className="page-kicker">{t.recentBills}</span><h2>{t.latestActivity}</h2></div><Link href="/owner/invoices">{t.viewAll}</Link></div>
           <div className="compact-list">
-            {loading?<div className="skeleton-list"><i/><i/><i/></div>:data.recentInvoices.length === 0 ? <div className="empty-state">{t.noBillsDashboard}</div> : data.recentInvoices.map((invoice) => (
+            {loading?<div className="skeleton-list"><i/><i/><i/></div>:!data ? <div className="empty-state">{unavailable}</div> : data.recentInvoices.length === 0 ? <div className="empty-state">{t.noBillsDashboard}</div> : data.recentInvoices.map((invoice) => (
               <div className="compact-row" key={invoice.id}>
                 <div><strong>{invoice.invoice_number}</strong><small>{new Date(invoice.created_at).toLocaleString('en-IN')}</small></div>
                 <div className="compact-row-right"><strong>{formatINR(invoice.grand_total)}</strong><small>{localizedStatus(org.preferredLanguage,invoice.payment_status)}</small></div>

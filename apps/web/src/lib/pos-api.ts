@@ -148,11 +148,11 @@ export function getOwnerReport(from: string, to: string, gst = false) {
   return authenticatedApiRequest<PosResponse<Record<string, unknown>>>(`/pos/reports/${gst ? 'gst-summary' : 'summary'}?${params}`);
 }
 
-export function getOwnerDashboard(todayStart: string) {
+export function getOwnerDashboard(todayStart: string, signal?: AbortSignal) {
   return authenticatedApiRequest<PosResponse<{
     todaySales: number; todayBills: number; lowStock: number; outstanding: number;
     recentInvoices: DashboardInvoice[];
-  }>>(`/pos/dashboard?${new URLSearchParams({ todayStart })}`);
+  }>>(`/pos/dashboard?${new URLSearchParams({ todayStart })}`, { signal });
 }
 
 type DashboardInvoice = { id: string; invoice_number: string; grand_total: number; payment_status: string; created_at: string };

@@ -4,34 +4,40 @@ import WorkspaceLogo from '@/components/pos/WorkspaceLogo';
 import { useEffect, useState } from 'react';
 import { getCachedOrganization } from '@/lib/pos';
 import { posText, type PosLanguage } from '@/lib/pos-i18n';
+import { uiText } from '@/lib/pos-language';
 
-type Props = { language?: PosLanguage; compact?: boolean };
+type Props = { language?: PosLanguage; compact?: boolean; failed?: boolean; onRetry?: () => void };
 
-export default function WorkspaceLoader({ language, compact = false }: Props) {
-  const [mounted,setMounted]=useState(false);
-  const [cachedLanguage,setCachedLanguage]=useState<PosLanguage>('en');
-  const [step,setStep]=useState(0);
+export default function WorkspaceLoader({ language, compact = false, failed = false, onRetry }: Props) {
+  const [cachedLanguage, setCachedLanguage] = useState<PosLanguage>('en');
+  const [waiting, setWaiting] = useState(false);
 
-  useEffect(()=>{
-    setMounted(true);
-    const cached=getCachedOrganization()?.preferredLanguage;
-    if(cached==='en'||cached==='hi'||cached==='hinglish')setCachedLanguage(cached);
-  },[]);
+  useEffect(() => {
+    const cached = getCachedOrganization()?.preferredLanguage;
+    if (cached === 'en' || cached === 'hi' || cached === 'hinglish') setCachedLanguage(cached);
+  }, []);
 
-  const activeLanguage:PosLanguage = language ?? (mounted ? cachedLanguage : 'en');
-  const t=posText(activeLanguage);
-  const steps=[t.checkingAccount,t.loadingBusiness,t.syncingSettings,t.almostReady];
+  useEffect(() => {
+    if (failed) return;
+    const timer = window.setTimeout(() => setWaiting(true), 8_000);
+    return () => window.clearTimeout(timer);
+  }, [failed]);
 
-  useEffect(()=>{
-    const timer=window.setInterval(()=>setStep(current=>Math.min(current+1,steps.length-1)),450);
-    return()=>window.clearInterval(timer);
-  },[steps.length]);
+  const activeLanguage = language ?? cachedLanguage;
+  const t = posText(activeLanguage);
+  const text = (en: string, hi: string, hinglish: string) => uiText(activeLanguage, en, hi, hinglish);
+  const unavailable = text('Workspace could not load', 'वर्कस्पेस लोड नहीं हुआ', 'Workspace load nahi hua');
 
-  return <main className={`workspace-loader ${compact?'workspace-loader-compact':''}`} aria-live="polite" aria-busy="true">
+  return <main className={`workspace-loader ${compact ? 'workspace-loader-compact' : ''}`}>
     <div className="workspace-loader-card">
-      <div className="loader-brand-row"><WorkspaceLogo className="loader-brand-mark"/><div><strong>Brandspire POS</strong><small>{t.preparingWorkspace}</small></div></div>
-      <div className="loader-progress"><span style={{width:`${25+step*25}%`}}/></div>
-      <div className="loader-status"><span className="loader-dot"/>{steps[step]}</div>
+      <div className="loader-brand-row"><WorkspaceLogo className="loader-brand-mark"/><div><strong>Brandspire POS</strong><small>{failed ? unavailable : t.preparingWorkspace}</small></div></div>
+      {failed ? <>
+        <p className="muted" role="alert">{text('Check your internet connection and try again.', 'इंटरनेट कनेक्शन जाँचें और दोबारा कोशिश करें।', 'Internet check karein aur dobara try karein.')}</p>
+        {onRetry && <button className="btn btn-primary" type="button" onClick={() => { setWaiting(false); onRetry(); }}>{text('Try again', 'दोबारा कोशिश करें', 'Dobara try karein')}</button>}
+      </> : <div className="loader-status top-gap" role="status">
+        <span className="loader-dot" aria-hidden="true"/>
+        {waiting ? text('Still connecting. This can take longer after a quiet period.', 'कनेक्ट हो रहा है। कुछ समय बाद खोलने पर थोड़ा अधिक समय लग सकता है।', 'Abhi connect ho raha hai. Kuch der baad kholne par zyada samay lag sakta hai.') : t.loadingBusiness}
+      </div>}
     </div>
   </main>;
 }

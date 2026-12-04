@@ -15,8 +15,12 @@ const { OwnerService } = await import('../dist/owner/owner.service.js');
 const client = createClient({ url: 'file::memory:' });
 let lastWrite = Promise.resolve();
 let beforeNextWrite;
+let databaseRequests = 0;
 const database = {
-  execute: (sql, args = []) => client.execute({ sql, args }),
+  execute(sql, args = []) {
+    databaseRequests += 1;
+    return client.execute({ sql, args });
+  },
   transaction(work) {
     const beforeWrite = beforeNextWrite;
     beforeNextWrite = undefined;
@@ -65,6 +69,11 @@ const body = (installationPaymentMethod = 'CASH_ON_INSTALLATION') => ({
 });
 const approve = applicationId => admin.approve(applicationId, 'admin', { accessMode: 'TRIAL', durationDays: 3 });
 const status = (code, message) => error => error.getStatus?.() === code && message.test(error.message);
+async function expectRoute(uid, route) {
+  const before = databaseRequests;
+  assert.deepEqual(await auth.postLoginRoute(uid), { route });
+  assert.equal(databaseRequests - before, 1, 'The login destination must resolve in one database request');
+}
 
 try {
   await applyMigrations(client, fileURLToPath(new URL('../migrations', import.meta.url)));
@@ -76,11 +85,16 @@ try {
   await sql(`INSERT INTO platform_admins(user_id) VALUES ('admin'), ('privileged-staff')`);
   await sql(`INSERT INTO organizations(id, name, slug, status, owner_user_id) VALUES
     ('shop', 'Shop', 'shop', 'ACTIVE', 'existing-owner'), ('other', 'Other', 'other', 'ACTIVE', 'existing-owner')`);
-  for (const [id, shop, role] of [['existing-owner', 'shop', 'OWNER'], ['staff', 'shop', 'STAFF'], ['shared-staff', 'shop', 'STAFF'],
-    ['shared-staff', 'other', 'STAFF'], ['privileged-staff', 'shop', 'STAFF']]) {
+  for (const [id, shop, role] of [['existing-owner', 'shop', 'OWNER'], ['existing-owner', 'other', 'STAFF'], ['staff', 'shop', 'STAFF'],
+    ['shared-staff', 'shop', 'STAFF'], ['shared-staff', 'other', 'STAFF'], ['privileged-staff', 'shop', 'STAFF']]) {
     await sql(`INSERT INTO organization_members(id, organization_id, user_id, role) VALUES (?, ?, ?, ?)`, [`${shop}:${id}`, shop, id, role]);
     if (shop === 'shop' && role === 'STAFF') await sql(`INSERT INTO staff_profiles(user_id, organization_id, full_name, email) VALUES (?, ?, ?, ?)`, [id, shop, id, email(id)]);
   }
+  await expectRoute('admin', '/admin');
+  await expectRoute('privileged-staff', '/admin');
+  await expectRoute('existing-owner', '/owner');
+  await expectRoute('staff', '/staff');
+  await expectRoute('no-application', '/');
   await assert.rejects(profileGuard.canActivate(context({ headers: { authorization: 'Bearer disabled' } })), status(401, /disabled/));
   const ownerRequest = { headers: { authorization: 'Bearer existing-owner' }, organizationId: 'other' };
   assert.equal(await ownerGuard.canActivate(context(ownerRequest)), true);
@@ -98,6 +112,7 @@ try {
   assert.deepEqual(resets, ['staff']);
   await assert.rejects(owner.setStaffStatus('shop', 'existing-owner', 'staff', { active: true }), status(403, /Subscription/));
   assert.equal((await owner.setStaffStatus('shop', 'existing-owner', 'staff', { active: false })).active, false);
+  await expectRoute('staff', '/');
   await sql(`INSERT INTO subscriptions(id, organization_id, status, starts_at, ends_at) VALUES ('sub', 'shop', 'TRIAL', ?, ?)`, [new Date(Date.now() - 1000).toISOString(), new Date(Date.now() + 3600000).toISOString()]);
   assert.equal((await owner.setStaffStatus('shop', 'existing-owner', 'staff', { active: true })).active, true);
   await sql(`UPDATE organizations SET status = 'SUSPENDED' WHERE id = 'shop'`);
@@ -108,6 +123,7 @@ try {
   await assert.rejects(ownerGuard.canActivate(context(ownerRequest)), status(401, /Owner/));
 
   const first = await auth.submitOwnerApplication(signIn('applicant'), body());
+  await expectRoute('applicant', '/auth/status');
   assert.equal((await auth.submitOwnerApplication(signIn('applicant'), body())).applicationId, first.applicationId);
   await assert.rejects(auth.submitOwnerApplication(signIn('applicant'), body('CASHFREE')), status(409, /payment choice/));
   for (const claims of [{ emailVerified: false }, { disabled: true }, { email: 'different@example.test' }]) {
@@ -119,6 +135,7 @@ try {
   assert.equal(approvals.filter(result => result.status === 'fulfilled').length, 1);
   assert.equal((await sql(`SELECT count(*) AS count FROM organizations WHERE owner_user_id = 'applicant'`)).rows[0].count, 1);
   assert.equal((await sql(`SELECT count(*) AS count FROM organization_members WHERE user_id = 'applicant'`)).rows[0].count, 1);
+  await expectRoute('applicant', '/owner');
 
   const cashfree = await auth.submitOwnerApplication(signIn('cashfree'), body('CASHFREE'));
   accounts.set('cashfree', { email: email('cashfree'), emailVerified: true });

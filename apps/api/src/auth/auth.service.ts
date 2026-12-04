@@ -25,17 +25,18 @@ export class AuthService {
   constructor(private readonly database: TursoService) {}
 
   async postLoginRoute(uid: string) {
-    const admin = await this.database.execute(`SELECT 1 FROM platform_admins WHERE user_id = ? AND active = 1 LIMIT 1`, [uid]);
-    if (admin.rows.length) return { route: '/admin' };
-    const member = await this.database.execute(
-      `SELECT role FROM organization_members WHERE user_id = ? AND active = 1 ORDER BY CASE role WHEN 'OWNER' THEN 0 ELSE 1 END LIMIT 1`,
-      [uid]
+    // Resolve the destination in one database request, with the same role precedence.
+    const result = await this.database.execute(
+      `SELECT CASE
+         WHEN EXISTS (SELECT 1 FROM platform_admins WHERE user_id = ? AND active = 1) THEN '/admin'
+         WHEN EXISTS (SELECT 1 FROM organization_members WHERE user_id = ? AND active = 1 AND role = 'OWNER') THEN '/owner'
+         WHEN EXISTS (SELECT 1 FROM organization_members WHERE user_id = ? AND active = 1 AND role = 'STAFF') THEN '/staff'
+         WHEN EXISTS (SELECT 1 FROM owner_applications WHERE auth_user_id = ?) THEN '/auth/status'
+         ELSE '/'
+       END AS route`,
+      [uid, uid, uid, uid]
     );
-    const role = (member.rows[0] as { role?: string } | undefined)?.role;
-    if (role === 'OWNER') return { route: '/owner' };
-    if (role === 'STAFF') return { route: '/staff' };
-    const application = await this.database.execute(`SELECT 1 FROM owner_applications WHERE auth_user_id = ? LIMIT 1`, [uid]);
-    return { route: application.rows.length ? '/auth/status' : '/' };
+    return { route: String(result.rows[0]?.route ?? '/') };
   }
 
   async submitOwnerApplication(request: FirebaseRequest, input: unknown) {

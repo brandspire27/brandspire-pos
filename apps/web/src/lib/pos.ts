@@ -1,4 +1,6 @@
-import { authenticatedApiRequest } from '@/lib/firebase';
+import { ApiRequestError, authenticatedApiRequest, getFirebaseAuth } from '@/lib/firebase';
+import { withRequestDeadline } from '@/lib/request-deadline';
+import type { User } from 'firebase/auth';
 
 export type MemberRole = 'OWNER' | 'STAFF';
 
@@ -32,7 +34,8 @@ export function getCachedOrganization(): CurrentOrganization | null {
 }
 
 export function clearWorkspaceCache() {
-  if (typeof window !== 'undefined') window.localStorage.removeItem(WORKSPACE_CACHE_KEY);
+  if (typeof window === 'undefined') return;
+  try { window.localStorage.removeItem(WORKSPACE_CACHE_KEY); } catch { /* Browser storage may be disabled. */ }
 }
 
 function cacheWorkspace(value: CurrentOrganization) {
@@ -56,20 +59,40 @@ function normalizeWorkspace(row: Record<string,unknown>): CurrentOrganization {
   };
 }
 
+let workspaceRequest: { user: User; signal: AbortSignal; result: Promise<CurrentOrganization | null> } | undefined;
+
 export async function getCurrentOrganization(): Promise<CurrentOrganization | null> {
-  try {
-    const response = await authenticatedApiRequest<{ success: true; data: CurrentOrganization | null }>('/pos/workspace');
-    const current = response.data;
-    if (!current?.organizationId) { clearWorkspaceCache(); return null; }
-    cacheWorkspace(current);
-    return current;
-  } catch (error) {
-    if (error instanceof Error && /membership|access required|unauthorized|token|session has expired/i.test(error.message)) {
-      clearWorkspaceCache();
-      return null;
-    }
-    throw error;
-  }
+  return withRequestDeadline(async signal => {
+    const auth = getFirebaseAuth();
+    await auth.authStateReady();
+    signal.throwIfAborted();
+    const user = auth.currentUser;
+    if (!user) { clearWorkspaceCache(); return null; }
+    if (workspaceRequest?.user === user && !workspaceRequest.signal.aborted) return workspaceRequest.result;
+
+    const result = (async () => {
+      try {
+        const response = await authenticatedApiRequest<{ success: true; data: CurrentOrganization | null }>('/pos/workspace', { signal });
+        if (auth.currentUser !== user) throw new ApiRequestError(401);
+        if (response?.success !== true || !Object.hasOwn(response, 'data')) throw new ApiRequestError(503);
+        const current = response.data;
+        if (current === null) { clearWorkspaceCache(); return null; }
+        if (!current?.organizationId || !['OWNER', 'STAFF'].includes(current.role)) throw new ApiRequestError(503);
+        cacheWorkspace(current);
+        return current;
+      } catch (error) {
+        if (error instanceof ApiRequestError && error.status === 401) {
+          if (auth.currentUser === user) clearWorkspaceCache();
+          return null;
+        }
+        throw error;
+      }
+    })();
+    const entry = { user, signal, result };
+    workspaceRequest = entry;
+    try { return await result; }
+    finally { if (workspaceRequest === entry) workspaceRequest = undefined; }
+  });
 }
 
 export function isSubscriptionUsable(status: string, endsAt: string | null) {

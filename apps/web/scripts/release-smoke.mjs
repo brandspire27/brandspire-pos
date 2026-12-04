@@ -41,6 +41,7 @@ if (!run('TypeScript check', [join(dirname(require.resolve('typescript/package.j
 // Explicitly reviewed allowlist: never discover and run migration/admin/live-payment scripts.
 const suites = [
   "auth-error-message",
+  "login-startup",
   "language",
   "barcode",
   "product-photo-batch",

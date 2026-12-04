@@ -1,5 +1,6 @@
 import { getApp, getApps, initializeApp } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
+import { withRequestDeadline } from './request-deadline.ts';
 
 const required = (name: string, value: string | undefined) => {
   const result = (value ?? '').trim();
@@ -22,7 +23,24 @@ export async function getFirebaseIdToken() {
   const auth = getFirebaseAuth();
   await auth.authStateReady();
   const user = auth.currentUser;
-  return user ? user.getIdToken() : null;
+  if (!user) return null;
+  const token = await user.getIdToken();
+  return auth.currentUser === user ? token : null;
+}
+
+function apiBaseUrl() {
+  return (process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001').replace(/\/$/, '');
+}
+
+let lastWake = 0;
+
+/** Start the API while the visitor enters their details. Never gate sign-in on this request. */
+export function wakeApiForSignIn() {
+  if (!navigator.onLine || Date.now() - lastWake < 60_000) return;
+  lastWake = Date.now();
+  void withRequestDeadline(signal => fetch(`${apiBaseUrl()}/api/health`, {
+    cache: 'no-store', credentials: 'omit', signal
+  })).catch(() => undefined);
 }
 
 export class ApiRequestError extends Error {
@@ -71,22 +89,22 @@ export async function authenticatedApiRequest<T>(path: string, init?: RequestIni
     throw new Error('We couldn’t verify your sign-in. Please try again in a moment.');
   }
   if (!token) throw new ApiRequestError(401);
-  const base = (process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001').replace(/\/$/, '');
+  init?.signal?.throwIfAborted();
+  const headers = new Headers(init?.headers);
+  if (init?.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  headers.set('Authorization', `Bearer ${token}`);
   let response: Response;
   try {
-    response = await fetch(`${base}/api${path}`, {
+    response = await fetch(`${apiBaseUrl()}/api${path}`, {
       ...init,
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-        ...(init?.headers ?? {})
-      }
+      headers
     });
   } catch (error) {
     if (init?.signal?.aborted) throw error;
     throw new TypeError('Network request failed. Check your internet connection and try again.');
   }
   const body = await response.json().catch(() => ({}));
+  init?.signal?.throwIfAborted();
   if (!response.ok) {
     throw new ApiRequestError(response.status, body?.message ?? body?.error?.message);
   }
