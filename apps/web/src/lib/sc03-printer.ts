@@ -106,10 +106,10 @@ export function connectSc03Printer(progress: (message:string)=>void = ()=>{}): P
   return connecting;
 }
 
-/** Render legible bold, centered 58mm receipts. The SC03h bitmap transfer remains unchanged. */
-export function receiptPixels(lines: Sc03ReceiptLine[]): ImageData {
-  const WIDTH = 384; // Physically verified SC03h image width (48 bytes x 8 dots).
-  const MAX_TEXT_WIDTH = 356; // 14-dot margins on both sides.
+/** Render thermal receipts for either image export or direct SC03h printing. */
+export function renderThermalReceiptCanvas(lines: Sc03ReceiptLine[], width: 384 | 576 = 384): HTMLCanvasElement {
+  const WIDTH = width;
+  const MAX_TEXT_WIDTH = WIDTH - 28;
   const TOP_PADDING = 10;
   const BOTTOM_PADDING = 12;
   const canvas = document.createElement('canvas');
@@ -173,7 +173,7 @@ export function receiptPixels(lines: Sc03ReceiptLine[]): ImageData {
   }
 
   const height = TOP_PADDING + layout.reduce((sum, row) => sum + row.height, 0) + BOTTOM_PADDING;
-  if (height > 6000) throw new Error('Receipt is too long for the mini printer. Use PDF printing.');
+  if (height > 6000) throw new Error('Receipt is too long. Use system printing or PDF.');
   canvas.height = Math.max(1, height);
   const draw = canvas.getContext('2d')!;
   draw.fillStyle = '#fff';
@@ -191,7 +191,13 @@ export function receiptPixels(lines: Sc03ReceiptLine[]): ImageData {
     }
     y += row.height;
   }
-  return draw.getImageData(0, 0, WIDTH, canvas.height);
+  return canvas;
+}
+
+export function receiptPixels(lines: Sc03ReceiptLine[]): ImageData {
+  // The SC03h wire protocol uses 48 bytes (384 dots) per row.
+  const canvas = renderThermalReceiptCanvas(lines);
+  return canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height);
 }
 
 /** Manual action may open a chooser; checkout auto-print uses its already connected device. */

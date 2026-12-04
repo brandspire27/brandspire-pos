@@ -8,6 +8,7 @@ import { flushSync } from 'react-dom';
 import OwnerShell from '@/components/pos/OwnerShell';
 import StaffShell from '@/components/pos/StaffShell';
 import WorkspaceLoader from '@/components/pos/WorkspaceLoader';
+import PrinterAppReceipt from '@/components/pos/PrinterAppReceipt';
 import { formatDateTime, formatINR, getCurrentOrganization, type CurrentOrganization } from '@/lib/pos';
 import { invoicePdfRequiresSystemPrint, downloadA4InvoicePdf, shareA4InvoicePdf } from '@/lib/invoice-pdf';
 import { localizedStatus, posText, type PosLanguage } from '@/lib/pos-i18n';
@@ -300,6 +301,13 @@ export default function InvoiceDetailView({ invoiceId, portal }:Props){
             <p className="muted">{u('Select the same paper size in the print dialog. Use 100% scale and turn off browser headers/footers. Set copies in the print dialog.','प्रिंट विंडो में यही कागज़ चुनें। स्केल 100% रखें, ब्राउज़र हेडर/फुटर बंद करें और कॉपियाँ वहीं चुनें।','Print window mein yahi paper chunein. Scale 100% rakhein, browser header/footer band karein aur copies wahin chunein.')}</p>
             <a className="btn" href={`/printer-test?lang=${org.preferredLanguage}&portal=${portal}`}>{u('Printer setup & test','प्रिंटर सेटअप और जाँच','Printer setup aur test')}</a>
             {miniStatus&&<p role="status">{miniStatus}</p>}
+            <PrinterAppReceipt
+              language={org.preferredLanguage}
+              fileName={safeInvoice.invoice_number}
+              width={format==='THERMAL_80MM'?576:384}
+              disabled={miniPrinting}
+              lines={()=>miniReceiptLines(safeInvoice,items,safeBusiness,org.preferredLanguage,printSettings.receiptHeader,printSettings.receiptFooter)}
+            />
             <div className="sharing-note"><strong>{t.pdfSharing}</strong><span>{t.shareNote}</span></div>
           </aside>
         </div>

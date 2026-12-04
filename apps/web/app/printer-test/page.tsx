@@ -1,6 +1,7 @@
 'use client';
 import { useEffect, useState } from 'react';
 import WorkspaceLogo from '@/components/pos/WorkspaceLogo';
+import PrinterAppReceipt from '@/components/pos/PrinterAppReceipt';
 import { printSc03Receipt, supportsSc03Printing, getSc03Speed, setSc03Speed, type Sc03Speed } from '@/lib/sc03-printer';
 import { readPrinterPreferences, savePrinterPreferences, printPageSize, type PrinterPreferences, type PaperFormat } from '@/lib/printer-preferences';
 import { uiText } from '@/lib/pos-language';
@@ -44,6 +45,13 @@ export default function PrinterTestPage(){
       </fieldset>
       {storageWarning&&<p role="alert">{u('Settings could not be remembered. Choose the printer again in billing.','सेटिंग याद नहीं रख सके। बिलिंग में प्रिंटर फिर चुनें।','Settings yaad nahi rakh sake. Billing mein printer phir chunein.')}</p>}
       <div className={styles.actions}><button className="btn btn-primary" type="button" disabled={busy} onClick={()=>void test()}>{busy?u('Sending…','भेज रहे हैं…','Bhej rahe hain…'):u('Print test receipt','टेस्ट रसीद प्रिंट करें','Test receipt print karein')}</button><a className="btn" href={`/${portal}/billing`}>{u('Back to billing','बिलिंग पर वापस जाएँ','Billing par wapas jayein')}</a></div>{status&&<p role="status" aria-live="polite">{status}</p>}
+      <PrinterAppReceipt
+        language={language}
+        fileName="brandspire-test-receipt"
+        width={preferences.format==='THERMAL_80MM'?576:384}
+        disabled={busy}
+        lines={()=>[{text:receipt[0],style:'heading'},...receipt.slice(1),u('Thank you!','धन्यवाद!','Dhanyavaad!')]}
+      />
       </section>
     </main>
     <div className="print-only-shell"><style media="print">{`@page { size: ${printPageSize(preferences.format)}; margin: ${preferences.format==='A4'?'12mm':'3mm'}; }`}</style><article className={`print-document receipt ${preferences.format==='A4'?'receipt-a4':preferences.format==='THERMAL_80MM'?'receipt-80':'receipt-58'}`}>{receipt.map(line=><p key={line}>{line}</p>)}<p>{u('Thank you!','धन्यवाद!','Dhanyavaad!')}</p></article></div>
