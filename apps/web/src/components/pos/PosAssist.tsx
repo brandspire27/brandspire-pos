@@ -1,5 +1,5 @@
 'use client';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { authenticatedApiRequest, getFirebaseAuth } from '@/lib/firebase';
 import { getCurrentOrganization } from '@/lib/pos';
 import { photoBatchKey } from '@/lib/product-photo-batch';
@@ -8,6 +8,7 @@ import ProductPhotoInput from './ProductPhotoInput';
 import BillingQuickAdd, { type QuickAddedProduct } from './BillingQuickAdd';
 import BillPriceInput from './BillPriceInput';
 import { usePosLanguage, uiText } from '@/lib/pos-language';
+import styles from './PosAssist.module.css';
 
 type SpeechResult = { 0?: { transcript: string }; isFinal?: boolean };
 type BillPreviewItem = { product: { id: string; name: string; selling_price: number }; quantity: number; unitPrice?: number };
@@ -58,6 +59,8 @@ export default function PosAssist({ mode, onDraft, onConfirm, confirmLabel, prin
   const [voiceAvailable,setVoiceAvailable] = useState<boolean | null>(null);
   const [showTextFallback,setShowTextFallback] = useState(false);
   const [photoOpen, setPhotoOpen] = useState(false);
+  const photoPanelId = useId();
+  const typingPanelId = useId();
   const mounted = useRef(true);
   const activeRef = useRef(active); activeRef.current = active;
   const busyCallback = useRef(onBusyChange); busyCallback.current = onBusyChange;
@@ -96,6 +99,7 @@ export default function PosAssist({ mode, onDraft, onConfirm, confirmLabel, prin
   }
   function showTyping() {
     stopListening();
+    setPhotoOpen(false);
     setShowTextFallback(true);
     window.setTimeout(()=>textInput.current?.focus(),0);
   }
@@ -197,7 +201,7 @@ export default function PosAssist({ mode, onDraft, onConfirm, confirmLabel, prin
           setError(t('Instructions are too long. Shorten the text below before previewing.','निर्देश बहुत लंबे हैं। देखने से पहले नीचे का टेक्स्ट छोटा करें।','Instructions bahut lambe hain. Preview se pehle neeche ka text chhota karein.'));
           return;
         }
-        void draft(transcript);
+        void draft(transcript, mode === 'product' ? null : image);
       };
       next.onerror = e => fail(e.error);
       next.onend = () => fail('no-speech');
@@ -209,7 +213,7 @@ export default function PosAssist({ mode, onDraft, onConfirm, confirmLabel, prin
       next.start();
     } catch { fail(); }
   }
-  async function draft(instructions = text) {
+  async function draft(instructions = text, selectedImage: string | null | undefined = image) {
     if (!activeRef.current || inFlight.current) return;
     inFlight.current = true;
     operation.current = 'draft';
@@ -219,9 +223,9 @@ export default function PosAssist({ mode, onDraft, onConfirm, confirmLabel, prin
     pending.current = null; setPreview(null); clearPriceValidity(); setAddingMissing(null);
     updateBusy(true); setError(''); setSaved('');
     try {
-      const result = await authenticatedApiRequest<{ data: Record<string, unknown> }>('/pos/assist/draft', { method: 'POST', signal: controller.signal, body: JSON.stringify({ mode, text: instructions, image, batch: mode === 'product' && !!image, allowMissingProducts: mode === 'bill' }) });
+      const result = await authenticatedApiRequest<{ data: Record<string, unknown> }>('/pos/assist/draft', { method: 'POST', signal: controller.signal, body: JSON.stringify({ mode, text: instructions, image: selectedImage ?? undefined, batch: mode === 'product' && !!selectedImage, allowMissingProducts: mode === 'bill' }) });
       if (!currentAttempt()) return;
-      if(mode==='product'&&image&&!Array.isArray(result.data.products))throw new Error(t('The server returned a single product instead of the full list. Wait for the API update, then try again. No products were saved.','पूरी सूची की जगह केवल एक उत्पाद मिला। सर्वर अपडेट के बाद फिर कोशिश करें। कोई उत्पाद सेव नहीं हुआ।','Poori list ki jagah sirf ek product mila. Server update ke baad phir koshish karein. Koi product save nahi hua.'));
+      if(mode==='product'&&selectedImage&&!Array.isArray(result.data.products))throw new Error(t('The server returned a single product instead of the full list. Wait for the API update, then try again. No products were saved.','पूरी सूची की जगह केवल एक उत्पाद मिला। सर्वर अपडेट के बाद फिर कोशिश करें। कोई उत्पाद सेव नहीं हुआ।','Poori list ki jagah sirf ek product mila. Server update ke baad phir koshish karein. Koi product save nahi hua.'));
       pending.current = result.data; setPreview(result.data);
       readPreview(result.data);
     } catch (e) { if (currentAttempt()) setError(e instanceof Error ? e.message : t('Could not prepare draft.','ड्राफ्ट तैयार नहीं हुआ।','Draft taiyar nahi hua.')); }
@@ -271,32 +275,45 @@ export default function PosAssist({ mode, onDraft, onConfirm, confirmLabel, prin
   const instructionsField = <div className="field"><label htmlFor={`assist-${mode}`}>{mode === 'bill' ? t('Your instructions','आपके निर्देश','Aapke instructions') : t('Instructions','क्या करना है?','Kya karna hai?')}</label><textarea ref={textInput} id={`assist-${mode}`} className="input" rows={3} maxLength={2000} value={text} disabled={!active || busy || listening || batchOpen} onChange={e => { setText(e.target.value); pending.current = null; setPreview(null); }} /></div>;
   const saveDisabled = !active || busy || listening || !online || !!reviewError || missingProducts.length > 0 || invalidPriceCount > 0;
   const previewDisabled = !active || busy || listening || !online || batchOpen || (!text.trim() && !image);
-  const languageControl = <label className={mode === 'bill' ? 'voice-counter-language' : undefined}>{t('Voice language','बोलने की भाषा','Bolne ki bhasha')} <select className="select" value={speechLanguage} disabled={!active||listening||busy||batchOpen} onChange={e=>setSpeechLanguage(e.target.value)}><option value="hi-IN">{t('Hindi / Hinglish','हिंदी / हिंग्लिश','Hindi / Hinglish')}</option><option value="en-IN">{t('English (India)','अंग्रेज़ी (भारत)','English (India)')}</option></select></label>;
+  const languageControl = <label className="voice-counter-language">{t('Voice language','बोलने की भाषा','Bolne ki bhasha')} <select className="select" value={speechLanguage} disabled={!active||listening||busy||batchOpen} onChange={e=>setSpeechLanguage(e.target.value)}><option value="hi-IN">{t('Hindi / Hinglish','हिंदी / हिंग्लिश','Hindi / Hinglish')}</option><option value="en-IN">{t('English (India)','अंग्रेज़ी (भारत)','English (India)')}</option></select></label>;
   const microphone = <button type="button" className="voice-counter-mic" aria-pressed={listening} disabled={!active || busy || !online || batchOpen || voiceAvailable===false} onClick={()=>listening ? stopListening() : listen()}>{listening ? t('⏹ Listening… Stop','⏹ सुन रहे हैं… रोकें','⏹ Sun rahe hain… Rokein') : t('🎙 Tap and speak','🎙 यहाँ दबाकर बोलें','🎙 Yahan dabakar bolein')}</button>;
   const photoInput = <ProductPhotoInput disabled={!active || busy || listening || batchOpen} onError={message=>{if(activeRef.current&&mounted.current)setError(message);}} onPhoto={data => { if(!activeRef.current||!mounted.current)return; setImage(data); setError(''); pending.current = null; setPreview(null); }} />;
   const photoStatus = image && <p role="status">{t('Photo selected. Press Preview below.','फोटो चुनी गई है। नीचे देखें दबाएँ।','Photo chun li hai. Neeche Preview dabayein.')} <button type="button" className="btn" disabled={!active || busy || listening || batchOpen} onClick={() => { setImage(undefined); pending.current = null; setPreview(null); }}>{t('Remove photo','फोटो हटाएँ','Photo hatayein')}</button></p>;
   const privacyNote = <p className="muted">{t('Photos and complex requests are sent to the configured AI provider. Voice may use your browser’s speech service.','फोटो और जटिल अनुरोध आपके चुने हुए AI प्रदाता को भेजे जाते हैं। आवाज़ के लिए ब्राउज़र की सेवा इस्तेमाल हो सकती है।','Photos aur complex requests chune hue AI provider ko bheji jaati hain. Voice ke liye browser ki speech service istemal ho sakti hai.')}</p>;
-  const guidance = <label className={mode === 'bill' ? 'voice-counter-guidance' : undefined}><input type="checkbox" checked={audioHelp} onChange={e=>{setAudioHelp(e.target.checked);if(!e.target.checked)window.speechSynthesis?.cancel();}} />{t('Spoken guidance','बोलकर मदद करें','Bolkar madad karein')}</label>;
-  return <section className={`card inline-form-panel voice-counter${mode === 'bill' ? ' voice-counter--bill' : ''}`} hidden={!active} aria-label={t('AI assistant','AI सहायक','AI madad')}>
-    {mode === 'bill' ? <div className="voice-counter-head"><div><h2>{t('🧾 Make a bill','🧾 बिल बनाएँ','🧾 Bill banayein')}</h2><p>{t('Speak → Check → Save','बोलिए → जाँचिए → सेव कीजिए','Boliye → Check karein → Save karein')}</p></div>{languageControl}</div> : <><h2>{t('📦 Add stock','📦 माल जोड़ें','📦 Maal jodein')}</h2><p>{t('Speak → Check → Save','बोलिए → जाँचिए → सेव कीजिए','Boliye → Check karein → Save karein')}</p></>}
+  const guidance = <label className="voice-counter-guidance"><input type="checkbox" checked={audioHelp} onChange={e=>{setAudioHelp(e.target.checked);if(!e.target.checked)window.speechSynthesis?.cancel();}} />{t('Spoken guidance','बोलकर मदद करें','Bolkar madad karein')}</label>;
+  const photoToggle = <button type="button" className="btn voice-photo-toggle" aria-expanded={photoOpen} aria-controls={photoPanelId} disabled={!active||busy||listening||batchOpen} onClick={()=>setPhotoOpen(open=>!open)}>{image ? t('📷 Photo ready','📷 फोटो तैयार','📷 Photo taiyar') : t('📷 Photo','📷 फोटो','📷 Photo')}</button>;
+  const showTypingPanel = showTextFallback && (mode === 'bill' || !photoOpen);
+  const showTranscript = !showTextFallback && text.trim() && (mode === 'bill' || !photoOpen);
+  return <section className={`card inline-form-panel voice-counter ${mode === 'bill' ? 'voice-counter--bill' : styles.productCard}`} hidden={!active} aria-label={t('AI assistant','AI सहायक','AI madad')}>
+    <div className="voice-counter-head">
+      <div>
+        <h2>{mode === 'bill' ? t('🧾 Make a bill','🧾 बिल बनाएँ','🧾 Bill banayein') : t('📦 Add stock','📦 माल जोड़ें','📦 Maal jodein')}</h2>
+        <p>{t('Speak → Check → Save','बोलिए → जाँचिए → सेव कीजिए','Boliye → Check karein → Save karein')}</p>
+      </div>
+      {languageControl}
+    </div>
     {!online && <p role="alert">{t('Internet is disconnected. AI and saving through this assistant need a connection.','इंटरनेट बंद है। AI और इस सहायक से सेव करने के लिए इंटरनेट चाहिए।','Internet band hai. AI aur is assistant se save karne ke liye internet chahiye.')}</p>}
-    {mode === 'bill' ? <div className="voice-counter-input-row">{microphone}<button type="button" className="btn voice-photo-toggle" aria-expanded={photoOpen} aria-controls="assist-bill-photo" disabled={!active||busy||listening} onClick={()=>setPhotoOpen(open=>!open)}>{image ? t('📷 Photo ready','📷 फोटो तैयार','📷 Photo taiyar') : t('📷 Photo','📷 फोटो','📷 Photo')}</button></div> : microphone}
-    {mode === 'product'&&!showTextFallback&&<button type="button" className="btn" disabled={!active||busy||batchOpen} onClick={showTyping}>{t('Type instead','लिखकर बताएँ','Likhkar batayein')}</button>}
-    {mode === 'bill' && photoOpen && active && <div id="assist-bill-photo" className="voice-photo-panel">{photoInput}{photoStatus}{privacyNote}<button type="button" className="btn" disabled={previewDisabled} onClick={()=>void draft()}>{t('Preview','देखें','Preview dekhein')}</button></div>}
-    {showTextFallback&&<div className="voice-text-fallback">
+    <div className="voice-counter-input-row">
+      {microphone}
+      {mode === 'bill' ? photoToggle : <div className={styles.productActions}>
+        <button type="button" className="btn voice-photo-toggle" aria-expanded={showTypingPanel} aria-controls={typingPanelId} disabled={!active||busy||batchOpen} onClick={()=>showTypingPanel ? setShowTextFallback(false) : showTyping()}>{t('⌨ Type','⌨ लिखें','⌨ Likhein')}</button>
+        {photoToggle}
+      </div>}
+    </div>
+    {photoOpen && active && <div id={photoPanelId} className="voice-photo-panel">
+      {mode === 'product' && <p>{t('Photograph a list of up to 30 products with prices. Review each row before saving.','कीमतों सहित अधिकतम 30 उत्पादों की सूची की फोटो लें। सेव करने से पहले हर पंक्ति जाँचें।','Prices ke saath 30 tak products ki list ki photo lein. Save karne se pehle har line check karein.')}</p>}
+      {photoInput}{photoStatus}{privacyNote}
+      <button type="button" className="btn" disabled={previewDisabled || (mode === 'product' && !image)} onClick={()=>void draft()}>{t('Preview','देखें','Preview dekhein')}</button>
+    </div>}
+    {showTypingPanel&&<div id={typingPanelId} className="voice-text-fallback">
       <p role="status">{voiceAvailable===false?t('Voice is unavailable in this browser. Type your instructions below; you can still preview and check the draft.','इस ब्राउज़र में आवाज़ उपलब्ध नहीं है। नीचे निर्देश लिखें; ड्राफ्ट बनाकर जाँच सकते हैं।','Is browser mein voice available nahi hai. Neeche instructions likhein; draft banakar check kar sakte hain.'):t('Type or edit your instructions below, then preview. You can also try the microphone again.','नीचे निर्देश लिखें या सुधारें, फिर देखें दबाएँ। माइक्रोफ़ोन से फिर कोशिश भी कर सकते हैं।','Neeche instructions likhein ya sudharein, phir Preview dabayein. Microphone se phir try bhi kar sakte hain.')} {t('Your keyboard’s microphone can also dictate into this box.','कीबोर्ड के माइक्रोफ़ोन से भी इस बॉक्स में बोलकर लिख सकते हैं।','Keyboard ke microphone se bhi is box mein bolkar likh sakte hain.')}</p>
       {instructionsField}
-      <button type="button" className="btn btn-primary" disabled={previewDisabled} onClick={()=>draft()}>{t('Preview instructions','निर्देश का ड्राफ्ट देखें','Instructions ka preview dekhein')}</button>
+      {mode === 'product' && privacyNote}
+      <button type="button" className="btn btn-primary" disabled={previewDisabled || (mode === 'product' && !text.trim())} onClick={()=>void draft(text, mode === 'product' ? null : image)}>{t('Preview instructions','निर्देश का ड्राफ्ट देखें','Instructions ka preview dekhein')}</button>
     </div>}
-    {mode === 'bill' && !showTextFallback && text.trim() && <div className="voice-counter-transcript">{instructionsField}<button type="button" className="btn" disabled={previewDisabled} onClick={()=>void draft()}>{t('Update preview','ड्राफ्ट अपडेट करें','Preview update karein')}</button></div>}
+    {showTranscript && <div className="voice-counter-transcript">{instructionsField}<button type="button" className="btn" disabled={previewDisabled} onClick={()=>void draft(text, mode === 'product' ? null : image)}>{t('Update preview','ड्राफ्ट अपडेट करें','Preview update karein')}</button></div>}
     <p>{mode==='product' ? t('For example: Add twenty biscuit packets, ten rupees per packet.','जैसे: बीस पैकेट बिस्कुट जोड़ो, एक पैकेट दस रुपये।','Jaise: bees packet biscuit jodo, ek packet das rupaye.') : t('For example: Make a bill for two kilos of flour and one bottle of oil.','जैसे: दो किलो आटा और एक बोतल तेल का बिल बनाओ।','Jaise: do kilo aata aur ek bottle tel ka bill banao.')}</p>
-    {mode === 'product' ? <details><summary>{t('⌨ Type / Photo / Voice language','⌨ लिखें / फोटो / बोलने की भाषा','⌨ Likhein / Photo / Bolne ki bhasha')}</summary>
-    {languageControl}
-    <p>{t('Describe a product, or photograph a list of up to 30 products with prices. Review every detected row before saving.','एक उत्पाद बताएँ या कीमतों सहित अधिकतम 30 उत्पादों की सूची की फोटो लें। सेव करने से पहले हर पंक्ति जाँचें।','Ek product batayein ya prices ke saath 30 tak products ki list ki photo lein. Save karne se pehle har line check karein.')}</p>
-    {!showTextFallback&&instructionsField}
-    {active&&photoInput}{photoStatus}{privacyNote}{guidance}
-    <button type="button" className="btn" disabled={previewDisabled} onClick={()=>draft()}>{t('Preview','देखें','Preview dekhein')}</button>
-    </details> : guidance}
+    {guidance}
     {error && <div className="form-error" role="alert">{error}</div>}
     {saved && <p role="status">{saved}</p>}
     {batchOpen && preview && <ProductBatchReview products={preview.products as Record<string,unknown>[]} unresolved={Array.isArray(preview.unresolved) ? preview.unresolved as string[] : []} onSaved={onBatchSaved} onClose={() => { pending.current = null; setPreview(null); setImage(undefined); setText(''); }} />}

@@ -1,0 +1,14 @@
+.productCard {
+  padding: clamp(18px, 3vw, 30px);
+}
+
+.productActions {
+  display: flex;
+  gap: 8px;
+}
+
+@media (max-width: 520px) {
+  .productActions {
+    flex-direction: column;
+  }
+}
