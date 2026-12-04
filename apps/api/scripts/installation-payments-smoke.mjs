@@ -18,6 +18,7 @@ Object.assign(process.env, {
 const { AuthService } = await import('../dist/auth/auth.service.js');
 const { InstallationPaymentsService } = await import('../dist/payments/installation-payments.service.js');
 const { AdminService } = await import('../dist/admin/admin.service.js');
+const { getRuntimeConfig } = await import('../dist/config/runtime-config.js');
 const client = createClient({ url: 'file::memory:' });
 const database = {
   execute: (sql, args = []) => client.execute({ sql, args }),
@@ -37,25 +38,30 @@ const database = {
 };
 
 const orderStates = new Map();
+let environment = 'sandbox';
 const provider = {
   isConfigured: () => true,
-  getEnvironment: () => 'sandbox',
+  getEnvironment: () => environment,
   async request(path, init) {
     if (init?.method === 'POST') {
       const payload = JSON.parse(init.body);
       orderStates.set(payload.order_id, { status: 'ACTIVE', amount: payload.order_amount, currency: payload.order_currency });
-      return { order_id: payload.order_id, payment_session_id: `session_${payload.order_id}` };
+      return { order_id: payload.order_id, payment_session_id: `session_${payload.order_id}`,
+        order_status: 'ACTIVE', order_amount: payload.order_amount, order_currency: payload.order_currency };
     }
     const orderId = path.split('/')[2];
     const order = orderStates.get(orderId);
     if (path.endsWith('/payments')) {
       return [{
         cf_payment_id: `payment_${orderId}`,
+        order_id: orderId,
+        is_captured: true,
         payment_status: 'SUCCESS',
         payment_amount: order.amount,
         payment_currency: order.currency,
         payment_time: '2026-11-24T00:00:00Z',
-        payment_group: 'upi'
+        payment_group: 'upi',
+        ...order.payment
       }];
     }
     return { order_id: orderId, order_status: order.status, order_amount: order.amount, order_currency: order.currency };
@@ -128,7 +134,12 @@ try {
   assert.deepEqual([cashRow.status, Number(cashRow.amount)], ['DUE', 4999]);
 
   const installationPayments = new InstallationPaymentsService(database, provider);
-  const admin = new AdminService(database, installationPayments);
+  const admin = new AdminService(database, installationPayments, {
+    auth: () => ({
+      getUser: async uid => ({ uid, email: (await database.execute('SELECT email FROM user_profiles WHERE firebase_uid = ?', [uid])).rows[0]?.email,
+        emailVerified: true, disabled: false })
+    })
+  });
   const checkout = await installationPayments.checkout('cashfree-owner');
   assert.equal(checkout.amount, 2199);
   assert.equal(checkout.currency, 'INR');
@@ -171,6 +182,21 @@ try {
   );
 
   orderStates.set(checkout.orderId, { status: 'PAID', amount: 2199, currency: 'INR' });
+  orderStates.get(checkout.orderId).payment = { is_captured: false };
+  await assert.rejects(installationPayments.verify('cashfree-owner', { orderId: checkout.orderId }), /not confirmed/);
+  orderStates.get(checkout.orderId).payment = { order_id: 'different-order' };
+  await assert.rejects(installationPayments.verify('cashfree-owner', { orderId: checkout.orderId }), /not confirmed/);
+  const usedPayment = 'previous-captured-payment';
+  await client.execute(`INSERT INTO organizations(id, name, slug, owner_user_id)
+                        VALUES ('previous-org', 'Previous shop', 'previous-shop', 'admin')`);
+  await client.execute({
+    sql: `INSERT INTO payment_transactions(id, organization_id, provider, provider_payment_id, amount, currency, status)
+          VALUES ('previous-record', 'previous-org', 'CASHFREE_PG', ?, 2199, 'INR', 'SUCCESS')`,
+    args: [usedPayment]
+  });
+  orderStates.get(checkout.orderId).payment = { cf_payment_id: usedPayment };
+  await assert.rejects(installationPayments.verify('cashfree-owner', { orderId: checkout.orderId }), /already linked/);
+  orderStates.get(checkout.orderId).payment = undefined;
   const webhook = Buffer.from(JSON.stringify({
     type: 'PAYMENT_SUCCESS_WEBHOOK',
     data: { order: { order_id: checkout.orderId } }
@@ -181,6 +207,16 @@ try {
     (await auth.ownerApplication('cashfree-owner')).installation_payment_status,
     'PAID'
   );
+  getRuntimeConfig().appEnv = 'production';
+  await assert.rejects(installationPayments.checkout('cashfree-owner'), /unavailable in this environment/);
+  await assert.rejects(installationPayments.verify('cashfree-owner', { orderId: checkout.orderId }), /unavailable in this environment/);
+  assert.equal(await installationPayments.refreshForApplication(cashfreeApplication.applicationId), undefined);
+  environment = 'production';
+  assert.equal(await installationPayments.refreshForApplication(cashfreeApplication.applicationId), undefined,
+    'An old sandbox payment is not eligible for live approval');
+  await assert.rejects(installationPayments.verify('cashfree-owner', { orderId: checkout.orderId }), /environment does not match/);
+  getRuntimeConfig().appEnv = 'development';
+  environment = 'sandbox';
   const approved = await admin.approve(cashfreeApplication.applicationId, 'admin', {
     accessMode: 'TRIAL',
     durationDays: 3,
@@ -208,7 +244,7 @@ try {
     }),
     /Invalid option/
   );
-  console.log('Installation checkout smoke test passed (server pricing, Cashfree verification/reconciliation, approval and printer guards, cash collection, webhook, and invalid package rejection).');
+  console.log('Installation checkout passed: server pricing, captured payment/order identity, cross-purpose duplicate rejection, environment isolation, approval, cash collection, webhook and printer guards.');
 } finally {
   client.close();
 }

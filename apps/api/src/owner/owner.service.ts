@@ -1,8 +1,9 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { FirebaseAdminService } from '../common/firebase-admin.service';
 import { TursoService } from '../database/turso.service';
+import { assertActiveSubscription } from '../common/subscription-access';
 
 const createStaffSchema = z.object({
   fullName: z.string().trim().min(2).max(100),
@@ -16,6 +17,12 @@ const passwordSchema = z.object({ temporaryPassword: z.string().min(8).max(72) }
 @Injectable()
 export class OwnerService {
   constructor(private readonly database: TursoService, private readonly firebase: FirebaseAdminService) {}
+
+  async assertOperationalAccess(organizationId: string) {
+    const organization = await this.database.execute(`SELECT 1 FROM organizations WHERE id = ? AND status = 'ACTIVE'`, [organizationId]);
+    if (!organization.rows.length) throw new ForbiddenException('This workspace is suspended or inactive.');
+    await assertActiveSubscription(this.database, organizationId);
+  }
 
   async workspace(userId: string, organizationId: string) {
     const result = await this.database.execute(
@@ -54,14 +61,14 @@ export class OwnerService {
     const parsed = createStaffSchema.safeParse(input);
     if (!parsed.success) throw new BadRequestException(parsed.error.issues[0]?.message ?? 'Invalid staff details');
     const values = parsed.data;
+    await this.assertOperationalAccess(organizationId);
     const email = values.email.toLowerCase();
     let userId: string;
     try {
       const user = await this.firebase.auth().createUser({
         email,
         password: values.temporaryPassword,
-        displayName: values.fullName,
-        emailVerified: true
+        displayName: values.fullName
       });
       userId = user.uid;
     } catch (error) {
@@ -104,6 +111,7 @@ export class OwnerService {
   async setStaffStatus(organizationId: string, ownerUserId: string, staffUserId: string, input: unknown) {
     const parsed = statusSchema.safeParse(input);
     if (!parsed.success) throw new BadRequestException('Invalid staff status');
+    if (parsed.data.active) await this.assertOperationalAccess(organizationId);
     const updated = await this.database.execute(
       `UPDATE organization_members SET active = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
        WHERE organization_id = ? AND user_id = ? AND role = 'STAFF'`,
@@ -121,11 +129,21 @@ export class OwnerService {
   async resetStaffPassword(organizationId: string, ownerUserId: string, staffUserId: string, input: unknown) {
     const parsed = passwordSchema.safeParse(input);
     if (!parsed.success) throw new BadRequestException(parsed.error.issues[0]?.message ?? 'Invalid temporary password');
+    // Updating a Firebase password affects the entire account. Only a dedicated
+    // staff login for this shop can be managed here; shared or privileged users reset their own password.
     const member = await this.database.execute(
-      `SELECT 1 FROM organization_members WHERE organization_id = ? AND user_id = ? AND role = 'STAFF' LIMIT 1`,
+      `SELECT 1 FROM organization_members m
+       JOIN organizations o ON o.id = m.organization_id AND o.status = 'ACTIVE'
+       JOIN staff_profiles s ON s.user_id = m.user_id AND s.organization_id = m.organization_id
+       JOIN user_profiles p ON p.firebase_uid = m.user_id AND p.disabled = 0
+       WHERE m.organization_id = ? AND m.user_id = ? AND m.role = 'STAFF'
+         AND NOT EXISTS (SELECT 1 FROM organization_members other
+                         WHERE other.user_id = m.user_id AND other.organization_id <> m.organization_id)
+         AND NOT EXISTS (SELECT 1 FROM platform_admins a WHERE a.user_id = m.user_id)
+       LIMIT 1`,
       [organizationId, staffUserId]
     );
-    if (!member.rows.length) throw new NotFoundException('Staff member not found');
+    if (!member.rows.length) throw new NotFoundException('A staff password can only be reset for a dedicated account in this active shop.');
     try {
       await this.firebase.auth().updateUser(staffUserId, { password: parsed.data.temporaryPassword });
     } catch {

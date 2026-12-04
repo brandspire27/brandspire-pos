@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { once } from './operation';
@@ -79,7 +79,9 @@ export class PosService {
     const result = await this.database.execute(
       `SELECT o.id AS organizationId, o.name AS organizationName, m.role,
         o.preferred_language AS preferredLanguage, s.status AS subscriptionStatus,
-        s.ends_at AS endsAt, s.admin_message AS adminMessage
+        CASE WHEN s.status = 'GRACE_PERIOD' THEN COALESCE(s.grace_ends_at, s.ends_at)
+             ELSE s.ends_at END AS endsAt,
+        s.admin_message AS adminMessage
        FROM organizations o
        JOIN organization_members m ON m.organization_id = o.id AND m.user_id = ? AND m.active = 1
        LEFT JOIN subscriptions s ON s.id = (
@@ -242,6 +244,7 @@ export class PosService {
   }
 
   async updateProductPrice(organizationId: string, userId: string, role: 'OWNER' | 'STAFF', productId: string, input: unknown) {
+    if (role !== 'OWNER') throw new ForbiddenException('Owner access is required to change a catalogue price');
     const parsed = z.object({
       sellingPrice: editablePriceInput,
       expectedPrice: z.number().finite().min(0),
@@ -279,7 +282,7 @@ export class PosService {
     if (!result.rowsAffected) throw new NotFoundException('Product not found');
   }
 
-  async billingPolicy(organizationId: string) {
+  async billingPolicy(organizationId: string, role?: 'OWNER' | 'STAFF') {
     const settings = await this.settings(organizationId);
     const invoiceColumns = await this.database.execute('PRAGMA table_info(invoices)');
     const hasServiceCharges = ['service_charge', 'service_charge_tax_rate', 'service_charge_cgst', 'service_charge_sgst', 'service_charge_igst']
@@ -290,7 +293,7 @@ export class PosService {
       defaultPayment: String(settings.default_payment_method ?? 'CASH'),
       serviceCharges: hasServiceCharges,
       editableItemPrices: true,
-      editableProductPrices: true
+      editableProductPrices: role === 'OWNER'
     };
   }
 
@@ -405,6 +408,17 @@ export class PosService {
       const tax = Number(product.tax_inclusive) === 1 ? gross - taxable : taxable * rate;
       return { item, product, unitPrice, gross, taxable, tax };
     });
+    if (role === 'STAFF') {
+      const limit = Number(settings.allow_staff_discount) === 1 ? Number(settings.staff_discount_limit) : 0;
+      const remainingFraction = 1 - value.discountValue / 100;
+      const exceedsLimit = lines.some(({ product, unitPrice }) => {
+        const cataloguePrice = Number(product.selling_price);
+        const floor = cataloguePrice * (1 - limit / 100);
+        // Different edit controls all contribute to a markdown on this line.
+        return unitPrice * remainingFraction + 0.000001 < floor;
+      });
+      if (exceedsLimit) throw new ForbiddenException('The item price and bill discount together exceed the owner billing policy');
+    }
     const subtotal = lines.reduce((sum, line) => sum + line.taxable, 0);
     const discountAmount = value.discountType === 'PERCENT'
       ? subtotal * Math.min(value.discountValue, 100) / 100
@@ -593,7 +607,11 @@ export class PosService {
   }
 
   async issuePayment(organizationId: string, userId: string, invoiceId: string, input: unknown) {
-    const parsed = z.object({ amount: z.number().positive(), method: z.enum(['CASH', 'UPI', 'CARD', 'CREDIT', 'OTHER']), note: optionalText }).safeParse(input);
+    const parsed = z.object({
+      amount: editablePriceInput.refine(value => value > 0, 'Payment must be at least 0.01'),
+      method: z.enum(['CASH', 'UPI', 'CARD', 'OTHER']),
+      note: optionalText
+    }).safeParse(input);
     if (!parsed.success) throw new BadRequestException(parsed.error.issues[0]?.message ?? 'Invalid payment');
     return this.database.transaction(async (tx) => once(tx, organizationId, userId, 'issuePayment', invoiceId, input, async () => {
     const invoiceResult = await tx.execute({
@@ -603,11 +621,14 @@ export class PosService {
     });
     const invoice = invoiceResult.rows[0] as unknown as { customer_id:string|null; grand_total:number; amount_paid:number; amount_due:number; status:string } | undefined;
     if (!invoice || ['CANCELLED', 'REFUNDED'].includes(invoice.status)) throw new NotFoundException('Open invoice not found');
-    const amount = Math.round(parsed.data.amount * 100) / 100;
-    if (amount <= 0) throw new BadRequestException('Payment must be at least 0.01');
-    if (amount > Number(invoice.amount_due) + 0.001) throw new BadRequestException('Payment cannot exceed the outstanding amount');
-    const newPaid = Number(invoice.amount_paid) + amount;
-    const newDue = Math.max(0, Number(invoice.grand_total) - newPaid);
+    const amount = parsed.data.amount;
+    const amountCents = Math.round(amount * 100);
+    const paidCents = Math.round(Number(invoice.amount_paid) * 100);
+    const totalCents = Math.round(Number(invoice.grand_total) * 100);
+    const dueCents = Math.min(Math.round(Number(invoice.amount_due) * 100), totalCents - paidCents);
+    if (amountCents > dueCents) throw new BadRequestException('Payment cannot exceed the outstanding amount');
+    const newPaid = (paidCents + amountCents) / 100;
+    const newDue = (totalCents - paidCents - amountCents) / 100;
       await tx.execute({
         sql: `INSERT INTO payments(id, organization_id, invoice_id, amount, method, status, note, created_by)
               VALUES (?, ?, ?, ?, ?, 'CAPTURED', ?, ?)`,
@@ -618,7 +639,7 @@ export class PosService {
         args: [newPaid, newDue, newDue === 0 ? 'PAID' : 'PARTIALLY_PAID', newDue === 0 ? 'PAID' : 'PARTIALLY_PAID', invoiceId, organizationId]
       });
       if (invoice.customer_id) await tx.execute({
-        sql: `UPDATE customers SET outstanding_balance = MAX(0, outstanding_balance - ?), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND organization_id = ?`,
+        sql: `UPDATE customers SET outstanding_balance = MAX(0, ROUND(outstanding_balance - ?, 2)), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND organization_id = ?`,
         args: [amount, invoice.customer_id, organizationId]
       });
     return { invoiceId, amountPaid: newPaid, amountDue: newDue };

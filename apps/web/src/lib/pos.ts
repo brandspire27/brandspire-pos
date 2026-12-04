@@ -74,8 +74,7 @@ export async function getCurrentOrganization(): Promise<CurrentOrganization | nu
 
 export function isSubscriptionUsable(status: string, endsAt: string | null) {
   if (!['TRIAL', 'ACTIVE', 'GRACE_PERIOD'].includes(status)) return false;
-  if (!endsAt) return true;
-  return new Date(endsAt).getTime() > Date.now();
+  return typeof endsAt === 'string' && Date.parse(endsAt) > Date.now();
 }
 
 export function isTrialExpired(status: string, endsAt: string | null) {

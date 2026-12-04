@@ -43,6 +43,18 @@ try {
   assert.equal(detail.payments.length,1);
   assert.equal(Number(detail.invoice.amount_due),0);
   assert.equal(Number((await service.customer('a',customer)).outstanding_balance),0);
+  const smallProduct=await service.createProduct('a','a',{name:'Small payment',selling_price:0.8,stock:2});
+  const smallBill=await service.createInvoice('a','a','OWNER',{customerId:customer,items:[{productId:smallProduct,quantity:1}],amountPaid:0.1});
+  await assert.rejects(service.issuePayment('a','a',smallBill.invoice_id,{amount:0.7,method:'CREDIT'}),/Invalid/);
+  await assert.rejects(service.issuePayment('a','a',smallBill.invoice_id,{amount:0.701,method:'CASH'}),/decimal/);
+  await assert.rejects(service.issuePayment('a','a',smallBill.invoice_id,{amount:0.71,method:'CASH'}),/outstanding amount/);
+  const collected=await service.issuePayment('a','a',smallBill.invoice_id,{amount:0.7,method:'CASH'});
+  assert.equal(collected.amountPaid,0.8);
+  assert.equal(collected.amountDue,0);
+  const smallDetail=await service.invoiceDetail('a',smallBill.invoice_id);
+  assert.equal(smallDetail.invoice.payment_status,'PAID');
+  assert.equal(smallDetail.payments.length,2,'Only the two valid invoice payments are recorded');
+  assert.equal(Number((await service.customer('a',customer)).outstanding_balance),0);
   const before=Number((await service.product('a',product)).stock);
   await Promise.all([3,4].map(quantityChange=>service.adjustStock('a','a',product,{quantityChange})));
   assert.equal(Number((await service.product('a',product)).stock),before+7);

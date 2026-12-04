@@ -2,6 +2,7 @@ import { BadGatewayException, BadRequestException, Injectable, ServiceUnavailabl
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'crypto';
 import { TursoService } from '../database/turso.service';
 import { getRuntimeConfig } from '../config/runtime-config';
+import { requirePaymentEnvironment } from './cashfree-integrity';
 
 type BillingCycle = 'MONTHLY' | 'YEARLY';
 
@@ -72,9 +73,11 @@ export class CashfreeService {
   }
 
   async request<T>(path: string, init?: RequestInit): Promise<T> {
+    requirePaymentEnvironment(this.getEnvironment());
     const { clientId, clientSecret } = this.getCredentials();
     const response = await fetch(`${this.baseUrl()}${path}`, {
       ...init,
+      redirect: 'error',
       signal: AbortSignal.timeout(15000),
       headers: {
         accept: 'application/json',
@@ -304,9 +307,11 @@ export class CashfreeService {
 
   verifyWebhookSignature(rawBody: Buffer, timestamp: string, receivedSignature: string) {
     const secret = (process.env.CASHFREE_CLIENT_SECRET ?? '').trim();
-    if (!secret || !timestamp || !receivedSignature) return false;
+    if (!secret || typeof timestamp !== 'string' || !/^\d{10,17}$/.test(timestamp) ||
+        typeof receivedSignature !== 'string' || receivedSignature.length !== 44) return false;
     const expected = createHmac('sha256', secret)
-      .update(`${timestamp}${rawBody.toString('utf8')}`)
+      .update(timestamp, 'utf8')
+      .update(rawBody)
       .digest('base64');
     return safeEqual(expected, receivedSignature);
   }

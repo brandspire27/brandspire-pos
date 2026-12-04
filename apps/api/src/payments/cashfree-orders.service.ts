@@ -3,12 +3,13 @@ import { createHash, randomUUID } from 'crypto';
 import { TursoService } from '../database/turso.service';
 import { CashfreeService } from './cashfree.service';
 import { getRuntimeConfig } from '../config/runtime-config';
+import {
+  amountInPaise, capturedCashfreePayment, checkCashfreeOrder, paymentEnvironmentAllowed,
+  requirePaymentEnvironment, requireUnusedCashfreePayment, type CashfreeOrder
+} from './cashfree-integrity';
 
 type Cycle = 'MONTHLY' | 'HALF_YEARLY' | 'YEARLY';
 type Session = { id:string; organization_id:string; created_by:string; plan_id:string; billing_cycle:Cycle; term_months:number|null; amount:number; currency:string; status:string; subscription_id:string|null; metadata:string };
-type Order = { order_id:string; order_status:string; order_amount:number; order_currency:string; payment_session_id?:string };
-type Payment = { cf_payment_id:string|number; payment_status:string; payment_amount:number; payment_currency:string; payment_time?:string; payment_group?:string };
-const money = (value:unknown) => Math.round(Number(value) * 100);
 
 @Injectable()
 export class CashfreeOrdersService {
@@ -17,12 +18,13 @@ export class CashfreeOrdersService {
   async checkout(organizationId:string, ownerId:string, email:string, planId:string, cycle:Cycle) {
     const config = getRuntimeConfig();
     if (!this.cashfree.isConfigured()) throw new BadRequestException('Payments are not configured yet.');
+    const mode = requirePaymentEnvironment(this.cashfree.getEnvironment());
     const plan = (await this.database.execute('SELECT * FROM plans WHERE id = ? AND active = 1', [planId])).rows[0];
     const org = (await this.database.execute('SELECT name, phone FROM organizations WHERE id = ?', [organizationId])).rows[0];
     if (!plan || !org) throw new BadRequestException('Plan or business not found');
     const termMonths = cycle === 'YEARLY' ? 12 : cycle === 'HALF_YEARLY' ? 6 : 1;
     const amount = Number(cycle === 'MONTHLY' ? plan.monthly_price : cycle === 'HALF_YEARLY' ? plan.half_yearly_price : plan.yearly_price);
-    if (!Number.isFinite(amount) || amount <= 0) throw new BadRequestException('This plan price is unavailable.');
+    if (amountInPaise(amount) === undefined || plan.currency !== 'INR') throw new BadRequestException('This plan price is unavailable.');
     if (Number(plan.minimum_months) > termMonths) throw new BadRequestException('This plan requires a longer term. Choose yearly billing.');
     const phone = String(org.phone ?? '').replace(/\D/g, '').slice(-10);
     if (!/^[6-9]\d{9}$/.test(phone)) throw new BadRequestException('Add a valid business mobile number first.');
@@ -32,7 +34,7 @@ export class CashfreeOrdersService {
       const existing = (await tx.execute({sql:`SELECT * FROM subscription_checkout_sessions
         WHERE provider='CASHFREE_PG' AND status='CREATED' AND organization_id=? AND created_by=?
         AND plan_id=? AND term_months=? AND amount=? AND currency=? AND json_extract(metadata,'$.mode')=?
-        ORDER BY created_at DESC LIMIT 1`,args:[organizationId,ownerId,planId,termMonths,amount,String(plan.currency),this.cashfree.getEnvironment()]})).rows[0];
+        ORDER BY created_at DESC LIMIT 1`,args:[organizationId,ownerId,planId,termMonths,amount,String(plan.currency),mode]})).rows[0];
       if (existing?.request_payload) return {id:String(existing.id),provider_order_id:String(existing.provider_order_id),request_payload:String(existing.request_payload),provider_session_id:existing.provider_session_id ? String(existing.provider_session_id) : null,reused:true};
       const id = randomUUID();
       const orderId = `bsp_${id.replace(/-/g, '')}`;
@@ -44,20 +46,32 @@ export class CashfreeOrdersService {
       await tx.execute({sql:`INSERT INTO subscription_checkout_sessions
         (id,organization_id,created_by,plan_id,billing_cycle,amount,currency,provider,provider_order_id,metadata,term_months,request_payload)
         VALUES (?,?,?,?,?,?,?,'CASHFREE_PG',?,?,?,?)`,
-        args:[id,organizationId,ownerId,planId,cycle === 'YEARLY' ? 'YEARLY' : 'MONTHLY',amount,String(plan.currency),orderId,JSON.stringify({mode:this.cashfree.getEnvironment()}),termMonths,payload]});
+        args:[id,organizationId,ownerId,planId,cycle === 'YEARLY' ? 'YEARLY' : 'MONTHLY',amount,String(plan.currency),orderId,JSON.stringify({mode}),termMonths,payload]});
       return {id,provider_order_id:orderId,request_payload:payload,provider_session_id:null,reused:false};
     });
     const id=String(reserved.id), orderId=String(reserved.provider_order_id);
     if (reserved.reused && reserved.provider_session_id) {
       const result=await this.reconcile(orderId);
-      if (result.verified || result.providerStatus==='TEST_PAYMENT_SUCCESS') throw new BadRequestException('This payment is already confirmed. Refresh your subscription; do not pay again.');
-      if (['EXPIRED','TERMINATED','TERMINATION_REQUESTED'].includes(result.providerStatus)) throw new BadRequestException('Previous checkout has closed. Please try again to start a fresh checkout.');
+      if (result.verified) throw new BadRequestException('This payment is already confirmed. Refresh your subscription; do not pay again.');
+      if (['EXPIRED','TERMINATED'].includes(result.providerStatus)) throw new BadRequestException('Previous checkout has closed. Please try again to start a fresh checkout.');
+      if (result.providerStatus!=='ACTIVE') throw new BadRequestException('Previous checkout is closing. Check its status before retrying.');
       return {sessionId:id,orderId,paymentSessionId:String(reserved.provider_session_id),amount,currency:plan.currency,billingCycle:cycle};
     }
     // Replay the exact payload/key after a lost provider response.
-    const order = await this.cashfree.request<Order>('/orders', {method:'POST',headers:{'x-idempotency-key':id},body:String(reserved.request_payload)});
-    if (!order.payment_session_id || order.order_id !== orderId) throw new BadGatewayException('Cashfree checkout could not be prepared.');
-    await this.database.execute('UPDATE subscription_checkout_sessions SET provider_session_id = ? WHERE id = ?', [order.payment_session_id,id]);
+    const order = await this.cashfree.request<CashfreeOrder>('/orders', {method:'POST',headers:{'x-idempotency-key':id},body:String(reserved.request_payload)});
+    checkCashfreeOrder(order, orderId, amount, String(plan.currency));
+    if (order.order_status === 'PAID') {
+      const result = await this.reconcile(orderId);
+      if (result.verified) throw new BadRequestException('This payment is already confirmed. Refresh your subscription; do not pay again.');
+    }
+    if (['EXPIRED', 'TERMINATED'].includes(order.order_status)) {
+      await this.database.execute("UPDATE subscription_checkout_sessions SET status='CLOSED' WHERE id=? AND status='CREATED'", [id]);
+    }
+    if (order.order_status !== 'ACTIVE' || typeof order.payment_session_id !== 'string' || !order.payment_session_id.trim()) {
+      throw new BadGatewayException('Cashfree checkout could not be prepared.');
+    }
+    const prepared = await this.database.execute("UPDATE subscription_checkout_sessions SET provider_session_id = ? WHERE id = ? AND status = 'CREATED'", [order.payment_session_id,id]);
+    if (!prepared.rowsAffected) throw new BadRequestException('Checkout status changed. Check your subscription before starting payment again.');
     return {sessionId:id,orderId,paymentSessionId:order.payment_session_id,amount,currency:plan.currency,billingCycle:cycle};
   }
 
@@ -70,7 +84,7 @@ export class CashfreeOrdersService {
   }
 
   async recoverPending() {
-    if (!this.cashfree.isConfigured()) return {checked:0,recovered:0,failed:0};
+    if (!this.cashfree.isConfigured() || !paymentEnvironmentAllowed(this.cashfree.getEnvironment())) return {checked:0,recovered:0,failed:0};
     const cutoff=new Date(Date.now()-5*60*1000).toISOString();
     const rows=(await this.database.execute(`SELECT id,provider_order_id FROM subscription_checkout_sessions
       WHERE provider='CASHFREE_PG' AND status='CREATED' AND provider_order_id IS NOT NULL
@@ -91,30 +105,27 @@ export class CashfreeOrdersService {
   }
 
   async reconcile(orderId:string) {
+    const mode = requirePaymentEnvironment(this.cashfree.getEnvironment());
     const row = (await this.database.execute(`SELECT * FROM subscription_checkout_sessions WHERE provider = 'CASHFREE_PG' AND provider_order_id = ?`, [orderId])).rows[0];
     if (!row) throw new BadRequestException('Unknown payment order');
     const session = row as unknown as Session;
-    if (JSON.parse(session.metadata).mode !== this.cashfree.getEnvironment()) throw new BadRequestException('Payment environment does not match this checkout.');
+    if (JSON.parse(session.metadata).mode !== mode) throw new BadRequestException('Payment environment does not match this checkout.');
     if (session.status === 'ACTIVATED') return {verified:true,providerStatus:'PAID'};
-    const order = await this.cashfree.request<Order>(`/orders/${encodeURIComponent(orderId)}`);
-    if (order.order_id !== orderId || money(order.order_amount) !== money(session.amount) || order.order_currency !== session.currency)
-      throw new BadRequestException('Payment order amount or currency mismatch');
+    const order = await this.cashfree.request<CashfreeOrder>(`/orders/${encodeURIComponent(orderId)}`);
+    checkCashfreeOrder(order, orderId, session.amount, session.currency);
     if (order.order_status !== 'PAID') {
       if (['EXPIRED','TERMINATED'].includes(order.order_status)) await this.database.execute(
         "UPDATE subscription_checkout_sessions SET status='CLOSED' WHERE id=? AND status='CREATED'",[session.id]);
       return {verified:false,providerStatus:order.order_status};
     }
-    const payments = await this.cashfree.request<Payment[]>(`/orders/${encodeURIComponent(orderId)}/payments`);
-    const payment = payments.find(p => p.payment_status === 'SUCCESS' && money(p.payment_amount) === money(session.amount) && p.payment_currency === session.currency && p.cf_payment_id);
-    if (!payment) throw new BadGatewayException('Successful payment is not confirmed yet. Please check again.');
-    if (getRuntimeConfig().appEnv === 'production' && this.cashfree.getEnvironment() === 'sandbox') {
-      return {verified:false,providerStatus:'TEST_PAYMENT_SUCCESS'};
-    }
-    const paidAt = payment.payment_time && Number.isFinite(Date.parse(payment.payment_time)) ? new Date(payment.payment_time).toISOString() : new Date().toISOString();
+    const payments = await this.cashfree.request<unknown>(`/orders/${encodeURIComponent(orderId)}/payments`);
+    const payment = capturedCashfreePayment(payments, orderId, session.amount, session.currency);
     await this.database.transaction(async tx => {
       // Serializes webhook/return/retry races; one order can extend access only once.
       const fresh = (await tx.execute({sql:'SELECT status FROM subscription_checkout_sessions WHERE id = ?',args:[session.id]})).rows[0];
-      if (fresh.status === 'ACTIVATED') return;
+      if (fresh?.status === 'ACTIVATED') return;
+      if (!fresh || !['CREATED', 'CLOSED'].includes(String(fresh.status))) throw new BadRequestException('Payment checkout is no longer available.');
+      await requireUnusedCashfreePayment(tx, payment.id);
       const current = (await tx.execute({sql:'SELECT * FROM subscriptions WHERE organization_id = ? ORDER BY created_at DESC LIMIT 1',args:[session.organization_id]})).rows[0];
       const now = new Date();
       const remaining = current && ['ACTIVE','TRIAL','GRACE_PERIOD'].includes(String(current.status)) && Date.parse(String(current.ends_at)) > now.getTime();
@@ -123,11 +134,11 @@ export class CashfreeOrdersService {
       const subscriptionId = randomUUID();
       await tx.execute({sql:`INSERT INTO subscriptions(id,organization_id,plan_id,status,starts_at,ends_at,provider,provider_status,billing_cycle,last_payment_at,admin_message,created_at,term_months)
         VALUES (?,?,?,'ACTIVE',?,?,'CASHFREE_PG','PAID',?,?,?,?,?)`,
-        args:[subscriptionId,session.organization_id,session.plan_id,now.toISOString(),endsAt,session.billing_cycle,paidAt,'One-time payment. Renew manually; no automatic debit.',
+        args:[subscriptionId,session.organization_id,session.plan_id,now.toISOString(),endsAt,session.billing_cycle,payment.paidAt,'One-time payment. Renew manually; no automatic debit.',
           new Date(Math.max(now.getTime(),Date.parse(String(current?.created_at)) + 1 || 0)).toISOString(),session.term_months ?? (session.billing_cycle === 'YEARLY' ? 12 : 1)]});
       await tx.execute({sql:`INSERT INTO payment_transactions(id,organization_id,subscription_id,checkout_session_id,provider,provider_payment_id,amount,currency,status,method,captured_at,metadata)
-        VALUES (?,?,?,?,'CASHFREE_PG',?,?,?,'SUCCESS',?,?,?)`,args:[randomUUID(),session.organization_id,subscriptionId,session.id,String(payment.cf_payment_id),session.amount,session.currency,payment.payment_group ?? null,paidAt,JSON.stringify({order_id:orderId,mode:this.cashfree.getEnvironment()})]});
-      await tx.execute({sql:`UPDATE subscription_checkout_sessions SET status='ACTIVATED',subscription_id=?,payment_id=?,signature_verified_at=?,updated_at=? WHERE id=?`,args:[subscriptionId,String(payment.cf_payment_id),now.toISOString(),now.toISOString(),session.id]});
+        VALUES (?,?,?,?,'CASHFREE_PG',?,?,?,'SUCCESS',?,?,?)`,args:[randomUUID(),session.organization_id,subscriptionId,session.id,payment.id,session.amount,session.currency,payment.group,payment.paidAt,JSON.stringify({order_id:orderId,mode})]});
+      await tx.execute({sql:`UPDATE subscription_checkout_sessions SET status='ACTIVATED',subscription_id=?,payment_id=?,signature_verified_at=?,updated_at=? WHERE id=?`,args:[subscriptionId,payment.id,now.toISOString(),now.toISOString(),session.id]});
       await tx.execute({sql:`INSERT INTO subscription_events(id,organization_id,subscription_id,provider,event_type,provider_event_id,details) VALUES (?,?,?,'CASHFREE_PG','PAYMENT_VERIFIED',?,?)`,args:[randomUUID(),session.organization_id,subscriptionId,orderId,JSON.stringify({ends_at:endsAt,amount:session.amount})]});
     });
     return {verified:true,providerStatus:'PAID'};
@@ -148,7 +159,7 @@ export class CashfreeOrdersService {
       const result = await this.reconcile(orderId);
       // A success notification can precede the order API becoming consistent.
       // Do not acknowledge it as complete until reconciliation can grant access.
-      if (payload.type === 'PAYMENT_SUCCESS_WEBHOOK' && !result.verified && result.providerStatus !== 'TEST_PAYMENT_SUCCESS') {
+      if (payload.type === 'PAYMENT_SUCCESS_WEBHOOK' && !result.verified) {
         throw new BadGatewayException('Payment confirmation is pending. Retry this notification.');
       }
       await this.database.execute(`UPDATE payment_webhook_events SET processing_status='PROCESSED',error_message=NULL,processed_at=? WHERE provider='CASHFREE' AND provider_event_id=?`,[new Date().toISOString(),eventId]);

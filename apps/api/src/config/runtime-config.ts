@@ -111,7 +111,7 @@ export function getRuntimeConfig(): RuntimeConfig {
   cached = {
     appEnv,
     appVersion: (process.env.APP_VERSION ?? '0.22.0-dev').trim(),
-    releaseSha: (process.env.APP_RELEASE_SHA ?? '').trim() || undefined,
+    releaseSha: (process.env.RENDER_GIT_COMMIT || process.env.APP_RELEASE_SHA || '').trim() || undefined,
     port,
     webOrigins,
     publicApiUrl,

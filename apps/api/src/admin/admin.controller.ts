@@ -56,11 +56,11 @@ export class AdminController {
   async reject(
     @Param('id') id: string,
     @Req() request: AdminRequest,
-    @Body() body: { note?: string }
+    @Body() body?: { note?: string }
   ) {
     return {
       success: true,
-      data: await this.adminService.reject(id, request.adminUserId!, body.note ?? '')
+      data: await this.adminService.reject(id, request.adminUserId!, body?.note ?? '')
     };
   }
 

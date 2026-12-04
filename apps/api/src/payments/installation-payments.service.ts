@@ -4,9 +4,12 @@ import { z } from 'zod';
 import { getRuntimeConfig } from '../config/runtime-config';
 import { TursoService } from '../database/turso.service';
 import { CashfreeService } from './cashfree.service';
+import {
+  amountInPaise, capturedCashfreePayment, checkCashfreeOrder, paymentEnvironmentAllowed,
+  requirePaymentEnvironment, requireUnusedCashfreePayment, type CashfreeOrder
+} from './cashfree-integrity';
 
-const verifySchema = z.object({ orderId: z.string().regex(/^bspi_[a-f0-9]{32}$/) });
-const money = (value: unknown) => Math.round(Number(value) * 100);
+const verifySchema = z.strictObject({ orderId: z.string().regex(/^bspi_[a-f0-9]{32}$/) });
 
 type Application = {
   id: string;
@@ -24,26 +27,12 @@ type CheckoutSession = {
   provider: string;
   provider_order_id: string | null;
   provider_session_id: string | null;
+  provider_payment_id?: string | null;
   amount: number;
   currency: string;
   status: string;
   request_payload: string | null;
   metadata: string;
-};
-type CashfreeOrder = {
-  order_id: string;
-  order_status: string;
-  order_amount: number;
-  order_currency: string;
-  payment_session_id?: string;
-};
-type CashfreePayment = {
-  cf_payment_id: string | number;
-  payment_status: string;
-  payment_amount: number;
-  payment_currency: string;
-  payment_time?: string;
-  payment_group?: string;
 };
 
 @Injectable()
@@ -52,6 +41,7 @@ export class InstallationPaymentsService {
 
   async checkout(ownerUserId: string) {
     if (!this.cashfree.isConfigured()) throw new BadRequestException('Payments are not configured yet.');
+    const mode = requirePaymentEnvironment(this.cashfree.getEnvironment());
     const applicationResult = await this.database.execute(
       `SELECT id, email, business_name, phone, status, installation_package_code, installation_amount,
          installation_payment_method
@@ -64,46 +54,25 @@ export class InstallationPaymentsService {
     if (application.installation_payment_method !== 'CASHFREE') {
       throw new BadRequestException('This application did not choose Cashfree for installation payment.');
     }
-    if (!application.installation_package_code || !application.installation_amount) {
+    if (!application.installation_package_code || amountInPaise(application.installation_amount) === undefined) {
       throw new BadRequestException('Choose an available printer package before paying.');
     }
 
     const config = getRuntimeConfig();
     if (!config.publicApiUrl) throw new BadRequestException('Public backend URL is missing.');
-    const paidResult = await this.database.execute(
-      `SELECT provider_order_id, amount, currency FROM installation_checkout_sessions
-       WHERE application_id = ? AND provider = 'CASHFREE_PG' AND status = 'PAID'
-       ORDER BY created_at DESC LIMIT 1`,
-      [application.id]
-    );
-    const paidSession = paidResult.rows[0] as unknown as { provider_order_id: string; amount: number; currency: string } | undefined;
-    if (paidSession) {
-      return {
-        orderId: paidSession.provider_order_id,
-        paymentSessionId: null,
-        amount: paidSession.amount,
-        currency: paidSession.currency,
-        mode: this.cashfree.getEnvironment(),
-        alreadyPaid: true
-      };
-    }
-    let session = await this.reserveSession(application, config.publicApiUrl, config.webOrigins[0]);
+    const reserve = () => this.reserveSession(application, config.publicApiUrl!, config.webOrigins[0], mode);
+    let session = await reserve();
+    if (session.status === 'PAID') return this.checkoutResult(session, null);
     if (session.provider_session_id && session.provider_order_id) {
       const current = await this.reconcile(session.provider_order_id);
-      if (current.verified || current.providerStatus === 'TEST_PAYMENT_SUCCESS') {
-        return {
-          orderId: session.provider_order_id,
-          paymentSessionId: null,
-          amount: session.amount,
-          currency: session.currency,
-          mode: this.cashfree.getEnvironment(),
-          alreadyPaid: current.verified
-        };
-      }
+      if (current.verified) return this.checkoutResult(session, null);
       if (current.providerStatus === 'EXPIRED' || current.providerStatus === 'TERMINATED') {
-        session = await this.reserveSession(application, config.publicApiUrl, config.webOrigins[0]);
-      } else {
+        session = await reserve();
+        if (session.status === 'PAID') return this.checkoutResult(session, null);
+      } else if (current.providerStatus === 'ACTIVE') {
         return this.checkoutResult(session, session.provider_session_id);
+      } else {
+        throw new BadRequestException('Previous checkout is closing. Check its status before retrying.');
       }
     }
     if (!session.provider_order_id || !session.request_payload) {
@@ -115,14 +84,23 @@ export class InstallationPaymentsService {
       headers: { 'x-idempotency-key': session.id },
       body: session.request_payload
     });
-    if (!order.payment_session_id || order.order_id !== session.provider_order_id) {
+    checkCashfreeOrder(order, session.provider_order_id, session.amount, session.currency);
+    if (order.order_status === 'PAID') {
+      const result = await this.reconcile(session.provider_order_id);
+      if (result.verified) return this.checkoutResult(session, null);
+    }
+    if (['EXPIRED', 'TERMINATED'].includes(order.order_status)) {
+      await this.database.execute("UPDATE installation_checkout_sessions SET status = 'CLOSED' WHERE id = ? AND status = 'CREATED'", [session.id]);
+    }
+    if (order.order_status !== 'ACTIVE' || typeof order.payment_session_id !== 'string' || !order.payment_session_id.trim()) {
       throw new BadGatewayException('Cashfree installation checkout could not be prepared.');
     }
-    await this.database.execute(
+    const prepared = await this.database.execute(
       `UPDATE installation_checkout_sessions SET provider_session_id = ?, updated_at = ?
        WHERE id = ? AND status = 'CREATED'`,
       [order.payment_session_id, new Date().toISOString(), session.id]
     );
+    if (!prepared.rowsAffected) throw new BadRequestException('Checkout status changed. Check the installation payment before retrying.');
     return this.checkoutResult(session, order.payment_session_id);
   }
 
@@ -140,22 +118,27 @@ export class InstallationPaymentsService {
   }
 
   async refreshForApplication(applicationId: string) {
-    const result = await this.database.execute(
-      `SELECT provider_order_id, provider, status
-       FROM installation_checkout_sessions WHERE application_id = ?
-       ORDER BY created_at DESC LIMIT 1`,
-      [applicationId]
-    );
-    const session = result.rows[0] as unknown as { provider_order_id: string | null; provider: string; status: string } | undefined;
+    const mode = this.cashfree.getEnvironment();
+    if (!paymentEnvironmentAllowed(mode)) return undefined;
+    const readSession = async () => {
+      const result = await this.database.execute(
+        `SELECT s.provider_order_id, s.provider, s.status
+         FROM installation_checkout_sessions s JOIN owner_applications a ON a.id = s.application_id
+         WHERE a.id = ? AND a.installation_payment_method = 'CASHFREE'
+           AND s.provider = 'CASHFREE_PG' AND s.amount = a.installation_amount
+           AND s.currency = 'INR' AND json_extract(s.metadata, '$.mode') = ?
+           AND (s.status <> 'PAID' OR length(s.provider_payment_id) > 0)
+         ORDER BY (s.status = 'PAID') DESC, s.created_at DESC LIMIT 1`,
+        [applicationId, mode]
+      );
+      return result.rows[0] as unknown as { provider_order_id: string | null; provider: string; status: string } | undefined;
+    };
+    const session = await readSession();
     if (session?.provider === 'CASHFREE_PG' && session.status === 'CREATED' && session.provider_order_id) {
       await this.reconcile(session.provider_order_id);
+      return readSession();
     }
-    const refreshed = await this.database.execute(
-      `SELECT provider, status FROM installation_checkout_sessions
-       WHERE application_id = ? ORDER BY created_at DESC LIMIT 1`,
-      [applicationId]
-    );
-    return refreshed.rows[0] as unknown as { provider: string; status: string } | undefined;
+    return session;
   }
 
   async collectCash(applicationId: string, adminUserId: string) {
@@ -165,6 +148,8 @@ export class InstallationPaymentsService {
               FROM installation_checkout_sessions s
               JOIN owner_applications a ON a.id = s.application_id
               WHERE s.application_id = ? AND s.provider = 'CASH_ON_INSTALLATION'
+                AND a.installation_payment_method = 'CASH_ON_INSTALLATION'
+                AND a.status IN ('PENDING', 'APPROVED') AND s.amount = a.installation_amount
               ORDER BY s.created_at DESC LIMIT 1`,
         args: [applicationId]
       });
@@ -218,7 +203,7 @@ export class InstallationPaymentsService {
     );
     try {
       const result = await this.reconcile(orderId);
-      if (payload.type === 'PAYMENT_SUCCESS_WEBHOOK' && !result.verified && result.providerStatus !== 'TEST_PAYMENT_SUCCESS') {
+      if (payload.type === 'PAYMENT_SUCCESS_WEBHOOK' && !result.verified) {
         throw new BadGatewayException('Installation payment confirmation is pending. Retry this notification.');
       }
       await this.database.execute(
@@ -237,24 +222,32 @@ export class InstallationPaymentsService {
     }
   }
 
-  private checkoutResult(session: CheckoutSession, paymentSessionId: string) {
+  private checkoutResult(session: CheckoutSession, paymentSessionId: string | null) {
     return {
       orderId: session.provider_order_id!,
       paymentSessionId,
       amount: session.amount,
       currency: session.currency,
       mode: this.cashfree.getEnvironment(),
-      alreadyPaid: false
+      alreadyPaid: paymentSessionId === null
     };
   }
 
-  private async reserveSession(application: Application, publicApiUrl: string, webOrigin: string): Promise<CheckoutSession> {
+  private async reserveSession(application: Application, publicApiUrl: string, webOrigin: string, mode: 'sandbox' | 'production'): Promise<CheckoutSession> {
     return this.database.transaction(async tx => {
+      const applicationCurrent = await tx.execute({
+        sql: `SELECT 1 FROM owner_applications WHERE id = ? AND status = 'PENDING'
+              AND installation_payment_method = 'CASHFREE' AND installation_amount = ? AND installation_package_code = ?`,
+        args: [application.id, application.installation_amount, application.installation_package_code]
+      });
+      if (!applicationCurrent.rows.length) throw new BadRequestException('Application changed. Check your application status before paying.');
       const existing = await tx.execute({
         sql: `SELECT * FROM installation_checkout_sessions
-              WHERE application_id = ? AND provider = 'CASHFREE_PG' AND status = 'CREATED'
-              ORDER BY created_at DESC LIMIT 1`,
-        args: [application.id]
+              WHERE application_id = ? AND provider = 'CASHFREE_PG' AND amount = ?
+                AND json_extract(metadata, '$.mode') = ?
+                AND (status = 'CREATED' OR (status = 'PAID' AND length(provider_payment_id) > 0))
+              ORDER BY (status = 'PAID') DESC, created_at DESC LIMIT 1`,
+        args: [application.id, application.installation_amount, mode]
       });
       if (existing.rows[0]) return existing.rows[0] as unknown as CheckoutSession;
 
@@ -281,7 +274,7 @@ export class InstallationPaymentsService {
               (id, application_id, provider, provider_order_id, amount, currency, status, request_payload, metadata)
               VALUES (?, ?, 'CASHFREE_PG', ?, ?, 'INR', 'CREATED', ?, ?)`,
         args: [id, application.id, orderId, application.installation_amount, requestPayload,
-          JSON.stringify({ mode: this.cashfree.getEnvironment() })]
+          JSON.stringify({ mode })]
       });
       return {
         id,
@@ -293,28 +286,31 @@ export class InstallationPaymentsService {
         currency: 'INR',
         status: 'CREATED',
         request_payload: requestPayload,
-        metadata: JSON.stringify({ mode: this.cashfree.getEnvironment() })
+        metadata: JSON.stringify({ mode })
       };
     });
   }
 
   private async reconcile(orderId: string) {
+    const mode = requirePaymentEnvironment(this.cashfree.getEnvironment());
     const result = await this.database.execute(
-      `SELECT * FROM installation_checkout_sessions WHERE provider = 'CASHFREE_PG' AND provider_order_id = ? LIMIT 1`,
+      `SELECT s.* FROM installation_checkout_sessions s JOIN owner_applications a ON a.id = s.application_id
+       WHERE s.provider = 'CASHFREE_PG' AND s.provider_order_id = ? AND s.amount = a.installation_amount
+         AND a.installation_payment_method = 'CASHFREE' LIMIT 1`,
       [orderId]
     );
     const session = result.rows[0] as unknown as CheckoutSession | undefined;
     if (!session) throw new BadRequestException('Unknown installation payment order.');
-    const mode = JSON.parse(session.metadata).mode;
-    if (mode !== this.cashfree.getEnvironment()) {
+    if (JSON.parse(session.metadata).mode !== mode) {
       throw new BadRequestException('Payment environment does not match this checkout.');
     }
-    if (session.status === 'PAID') return { verified: true, providerStatus: 'PAID' };
+    if (session.status === 'PAID') {
+      if (!session.provider_payment_id) throw new BadGatewayException('Recorded installation payment details could not be confirmed.');
+      return { verified: true, providerStatus: 'PAID' };
+    }
 
     const order = await this.cashfree.request<CashfreeOrder>(`/orders/${encodeURIComponent(orderId)}`);
-    if (order.order_id !== orderId || money(order.order_amount) !== money(session.amount) || order.order_currency !== session.currency) {
-      throw new BadRequestException('Payment order amount or currency mismatch.');
-    }
+    checkCashfreeOrder(order, orderId, session.amount, session.currency);
     if (order.order_status !== 'PAID') {
       if (['EXPIRED', 'TERMINATED'].includes(order.order_status)) {
         await this.database.execute(
@@ -326,37 +322,28 @@ export class InstallationPaymentsService {
       return { verified: false, providerStatus: order.order_status };
     }
 
-    const payments = await this.cashfree.request<CashfreePayment[]>(`/orders/${encodeURIComponent(orderId)}/payments`);
-    const payment = payments.find(item =>
-      item.payment_status === 'SUCCESS' &&
-      money(item.payment_amount) === money(session.amount) &&
-      item.payment_currency === session.currency &&
-      item.cf_payment_id
-    );
-    if (!payment) throw new BadGatewayException('Successful installation payment is not confirmed yet. Please check again.');
-    if (getRuntimeConfig().appEnv === 'production' && this.cashfree.getEnvironment() === 'sandbox') {
-      return { verified: false, providerStatus: 'TEST_PAYMENT_SUCCESS' };
-    }
-
-    const paidAt = payment.payment_time && Number.isFinite(Date.parse(payment.payment_time))
-      ? new Date(payment.payment_time).toISOString()
-      : new Date().toISOString();
+    const payments = await this.cashfree.request<unknown>(`/orders/${encodeURIComponent(orderId)}/payments`);
+    const payment = capturedCashfreePayment(payments, orderId, session.amount, session.currency);
     await this.database.transaction(async tx => {
       const fresh = await tx.execute({
-        sql: `SELECT status FROM installation_checkout_sessions WHERE id = ?`,
+        sql: `SELECT s.status FROM installation_checkout_sessions s JOIN owner_applications a ON a.id = s.application_id
+              WHERE s.id = ? AND s.amount = a.installation_amount AND a.installation_payment_method = 'CASHFREE'`,
         args: [session.id]
       });
       if (fresh.rows[0]?.status === 'PAID') return;
-      await tx.execute({
+      if (!fresh.rows.length) throw new BadRequestException('Installation checkout is no longer available.');
+      await requireUnusedCashfreePayment(tx, payment.id);
+      const updated = await tx.execute({
         sql: `UPDATE installation_checkout_sessions
               SET status = 'PAID', provider_payment_id = ?, paid_at = ?, metadata = ?, updated_at = ?
               WHERE id = ? AND status IN ('CREATED', 'CLOSED')`,
-        args: [String(payment.cf_payment_id), paidAt, JSON.stringify({
+        args: [payment.id, payment.paidAt, JSON.stringify({
           mode,
           order_id: orderId,
-          payment_group: payment.payment_group ?? null
+          payment_group: payment.group
         }), new Date().toISOString(), session.id]
       });
+      if (!updated.rowsAffected) throw new BadRequestException('Installation payment could not be recorded.');
     });
     return { verified: true, providerStatus: 'PAID' };
   }

@@ -16,12 +16,17 @@ const user = await getAuth(app).getUserByEmail(email).catch(async error => {
   return getAuth(app).createUser({ email, password: randomBytes(32).toString('base64url'), emailVerified: false });
 });
 if (user.disabled) throw new Error('Cannot grant admin access to a disabled Firebase account');
+if (!user.emailVerified) {
+  throw new Error('Have the account holder verify their email in Firebase before granting administrator access.');
+}
 const db = createClient({ url: process.env.TURSO_DATABASE_URL, authToken: process.env.TURSO_AUTH_TOKEN });
 try {
   const tx = await db.transaction('write');
   try {
     const profile = await tx.execute({ sql: 'SELECT disabled FROM user_profiles WHERE firebase_uid = ?', args: [user.uid] });
     if (Number(profile.rows[0]?.disabled ?? 0) === 1) throw new Error('Cannot grant admin access to a disabled profile');
+    const membership = await tx.execute({ sql: 'SELECT 1 FROM organization_members WHERE user_id = ? LIMIT 1', args: [user.uid] });
+    if (membership.rows.length) throw new Error('Grant admin access to a separate account with no shop memberships.');
     await tx.execute({
       sql: `INSERT INTO user_profiles(firebase_uid, email, display_name) VALUES (?, ?, ?)
             ON CONFLICT(firebase_uid) DO UPDATE SET email = excluded.email`,

@@ -40,6 +40,9 @@ if (!run('Build API before testing compiled services', [require.resolve('@nestjs
 }
 // Explicitly reviewed allowlist: never discover and run migration/admin/live-payment scripts.
 const suites = [
+  "security-middleware",
+  "identity-access",
+  "pos-access-http",
   "db-migrate",
   "pos-billing",
   "pos-billing-race",

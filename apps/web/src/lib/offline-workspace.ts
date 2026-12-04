@@ -11,7 +11,7 @@ export function offlineWorkspaceValid(row:OfflineWorkspace,uid:string,portal:str
     &&org.role===(portal==='owner'?'OWNER':'STAFF')
     &&Number.isFinite(row.savedAt)&&now>=row.savedAt&&now-row.savedAt<24*60*60*1000
     &&['TRIAL','ACTIVE','GRACE_PERIOD'].includes(org.subscriptionStatus)
-    &&(!org.endsAt||new Date(org.endsAt).getTime()>now)
+    &&typeof org.endsAt==='string'&&Date.parse(org.endsAt)>now
     &&Array.isArray(row.products)&&Array.isArray(row.customers)&&!!row.policy;
 }
 export function saveOfflineWorkspace(row:OfflineWorkspace){localStorage.setItem(PREFIX+row.uid+':'+row.portal,JSON.stringify(row));}

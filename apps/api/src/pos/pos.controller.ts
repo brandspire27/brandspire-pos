@@ -7,6 +7,10 @@ import { TursoService } from '../database/turso.service';
 import { randomUUID } from 'node:crypto';
 import { PosAssistService } from './pos-assist.service';
 
+const STAFF_UPLOAD_PURPOSES = new Set(['INVOICE_PDF', 'PRODUCT_IMAGE']);
+const STAFF_DOWNLOAD_PURPOSES = new Set([...STAFF_UPLOAD_PURPOSES, 'BUSINESS_LOGO']);
+const OWNER_UPLOAD_PURPOSES = new Set([...STAFF_DOWNLOAD_PURPOSES, 'REPORT_EXPORT', 'DOCUMENT']);
+
 @Controller('pos')
 @UseGuards(PosAuthGuard)
 export class PosController {
@@ -35,8 +39,10 @@ export class PosController {
     @Body('purpose') purpose: string
   ) {
     if (!file) throw new BadRequestException('A file is required');
-    const allowedPurposes = ['INVOICE_PDF', 'PRODUCT_IMAGE', 'BUSINESS_LOGO', 'REPORT_EXPORT', 'DOCUMENT'];
-    if (!allowedPurposes.includes(purpose)) throw new BadRequestException('Invalid file purpose');
+    if (!OWNER_UPLOAD_PURPOSES.has(purpose)) throw new BadRequestException('Invalid file purpose');
+    if (request.ownerRole !== 'OWNER' && !STAFF_UPLOAD_PURPOSES.has(purpose)) {
+      throw new ForbiddenException('Owner access is required for this file purpose');
+    }
     const organizationId = request.organizationId!;
     const uploaded = await this.storage.uploadBusinessFile(organizationId, file.mimetype, file.buffer);
     const id = randomUUID();
@@ -60,11 +66,13 @@ export class PosController {
   @Get('files/:id/download')
   async downloadFile(@Req() request: PosRequest, @Param('id') id: string) {
     const result = await this.database.execute(
-      `SELECT object_key FROM file_objects WHERE id = ? AND organization_id = ? LIMIT 1`,
+      `SELECT object_key, purpose FROM file_objects WHERE id = ? AND organization_id = ? LIMIT 1`,
       [id, request.organizationId!]
     );
-    const row = result.rows[0] as { object_key?: string } | undefined;
-    if (!row?.object_key) throw new NotFoundException('File not found');
+    const row = result.rows[0] as { object_key?: string; purpose?: string } | undefined;
+    if (!row?.object_key || (request.ownerRole !== 'OWNER' && !STAFF_DOWNLOAD_PURPOSES.has(row.purpose ?? ''))) {
+      throw new NotFoundException('File not found');
+    }
     const url = await this.storage.createDownloadUrl(request.organizationId!, row.object_key);
     return { success: true, data: { url, expiresInSeconds: 180 } };
   }
@@ -122,7 +130,7 @@ export class PosController {
 
   @Get('billing-policy')
   async billingPolicy(@Req() request: PosRequest) {
-    return { success: true, data: await this.pos.billingPolicy(request.organizationId!) };
+    return { success: true, data: await this.pos.billingPolicy(request.organizationId!, request.ownerRole) };
   }
 
   @Get('settings')

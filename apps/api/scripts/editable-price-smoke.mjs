@@ -29,7 +29,8 @@ try {
     await database.execute('INSERT INTO organization_settings(organization_id) VALUES (?)', [id]);
   }
   assert.equal((await pos.billingPolicy('shop')).editableItemPrices, true);
-  assert.equal((await pos.billingPolicy('shop')).editableProductPrices, true);
+  assert.equal((await pos.billingPolicy('shop', 'OWNER')).editableProductPrices, true);
+  assert.equal((await pos.billingPolicy('shop', 'STAFF')).editableProductPrices, false);
   const product = await pos.createProduct('shop', 'owner', { name: 'Milk', selling_price: 100, tax_rate: 18, stock: 20 });
   const request = { sellingPrice: 125.5, expectedPrice: 100, operationId: randomUUID() };
   const updated = await pos.updateProductPrice('shop', 'owner', 'OWNER', product, request);
@@ -40,7 +41,7 @@ try {
   assert.equal(audit.length, 1);
   assert.deepEqual(JSON.parse(audit[0].summary), { previousPrice: 100, sellingPrice: 125.5 });
   await assert.rejects(pos.updateProductPrice('shop', 'owner', 'OWNER', product, { ...request, sellingPrice: 90 }), /different details/);
-  await assert.rejects(pos.updateProductPrice('shop', 'staff', 'STAFF', product, { ...request, operationId: randomUUID() }), /another device/);
+  await assert.rejects(pos.updateProductPrice('shop', 'owner', 'OWNER', product, { ...request, operationId: randomUUID() }), /another device/);
   await assert.rejects(pos.updateProductPrice('other', 'owner', 'OWNER', product, { ...request, operationId: randomUUID() }), /not found/);
   for (const price of [-1, NaN, Infinity, -Infinity, null, '', '10', 1.001, Number.MAX_VALUE]) {
     await assert.rejects(pos.updateProductPrice('shop', 'owner', 'OWNER', product, { ...request, expectedPrice: 125.5, sellingPrice: price, operationId: randomUUID() }));
@@ -48,9 +49,9 @@ try {
   }
   await assert.rejects(pos.updateProductPrice('shop', 'owner', 'OWNER', product, { ...request, expectedPrice: 125.5, stock: 999, operationId: randomUUID() }));
   const staffPrice = { sellingPrice: 0, expectedPrice: 125.5, operationId: randomUUID() };
-  await pos.updateProductPrice('shop', 'staff', 'STAFF', product, staffPrice);
-  close((await pos.product('shop', product)).selling_price, 0);
-  await pos.updateProductPrice('shop', 'owner', 'OWNER', product, { sellingPrice: 100, expectedPrice: 0, operationId: randomUUID() });
+  await assert.rejects(pos.updateProductPrice('shop', 'staff', 'STAFF', product, staffPrice), /Owner access/);
+  close((await pos.product('shop', product)).selling_price, 125.5);
+  await pos.updateProductPrice('shop', 'owner', 'OWNER', product, { sellingPrice: 100, expectedPrice: 125.5, operationId: randomUUID() });
 
   for (const inclusive of [false, true]) {
     const p = inclusive ? await pos.createProduct('shop', 'owner', { name: 'Inclusive', selling_price: 118, tax_rate: 18, tax_inclusive: true, stock: 10 }) : product;
@@ -78,10 +79,23 @@ try {
     close(credit.total_amount, 180.42);
   }
   const freeInput = { clientInvoiceId: randomUUID(), items: [{ productId: product, quantity: 1, expectedPrice: 150, unitPrice: 0 }] };
-  const free = await pos.createInvoice('shop', 'staff', 'STAFF', freeInput);
+  const staffStock = Number((await pos.product('shop', product)).stock);
+  await assert.rejects(pos.createInvoice('shop', 'staff', 'STAFF', freeInput), /owner billing policy/);
+  close((await pos.product('shop', product)).stock, staffStock);
+  const free = await pos.createInvoice('shop', 'owner', 'OWNER', freeInput);
   close(free.grand_total, 0);
   close((await pos.invoiceDetail('shop', free.invoice_id)).items[0].unit_price, 0);
   await assert.rejects(pos.createInvoice('shop', 'staff', 'STAFF', { ...freeInput, clientInvoiceId: randomUUID(), discountValue: 10 }), /discount/);
+  await database.execute(
+    'UPDATE organization_settings SET allow_staff_discount = 1, staff_discount_limit = 20 WHERE organization_id = ?',
+    ['shop']
+  );
+  const staffBill = { items: [{ productId: product, quantity: 1, expectedPrice: 150, unitPrice: 135 }], discountType: 'PERCENT' };
+  const stockBeforeCombinedMarkdown = Number((await pos.product('shop', product)).stock);
+  await assert.rejects(pos.createInvoice('shop', 'staff', 'STAFF', { ...staffBill, discountValue: 20 }), /item price and bill discount together/);
+  close((await pos.product('shop', product)).stock, stockBeforeCombinedMarkdown);
+  const approvedMarkdown = await pos.createInvoice('shop', 'staff', 'STAFF', { ...staffBill, discountValue: 10 });
+  close(approvedMarkdown.grand_total, 143.37);
   const stockBefore = Number((await pos.product('shop', product)).stock);
   const raceInput = { clientInvoiceId: randomUUID(), items: [{ productId: product, quantity: 1, unitPrice: 25 }] };
   const concurrent = await Promise.all([pos.createInvoice('shop', 'owner', 'OWNER', raceInput), pos.createInvoice('shop', 'owner', 'OWNER', raceInput)]);

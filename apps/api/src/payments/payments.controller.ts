@@ -13,8 +13,8 @@ type OwnerRequest = { ownerUserId?: string; organizationId?: string; ownerEmail?
 type AdminRequest = { adminUserId?: string; adminEmail?: string };
 type RawRequest = { rawBody?: Buffer };
 
-const checkoutSchema = z.object({ planId: z.string().uuid(), billingCycle: z.enum(['MONTHLY','HALF_YEARLY','YEARLY']) });
-const verifySchema = z.object({ orderId: z.string().regex(/^bsp_[a-f0-9]{32}$/) });
+const checkoutSchema = z.strictObject({ planId: z.string().uuid(), billingCycle: z.enum(['MONTHLY','HALF_YEARLY','YEARLY']) });
+const verifySchema = z.strictObject({ orderId: z.string().regex(/^bsp_[a-f0-9]{32}$/) });
 const cancelSchema = z.object({ cancelAtPeriodEnd: z.boolean().default(true) });
 const syncPlanSchema = z.object({ billingCycle: z.enum(['MONTHLY','YEARLY']) });
 

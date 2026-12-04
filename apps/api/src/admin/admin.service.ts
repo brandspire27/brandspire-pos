@@ -1,9 +1,11 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { TursoService } from '../database/turso.service';
 import { InstallationPaymentsService } from '../payments/installation-payments.service';
 import { installationPackages } from '../payments/installation-packages';
+import { FirebaseAdminService } from '../common/firebase-admin.service';
+import { getRuntimeConfig } from '../config/runtime-config';
 
 const approvalSchema = z.object({
   accessMode: z.enum(['TRIAL', 'SUBSCRIPTION']),
@@ -31,7 +33,8 @@ type SubscriptionRow = {
 export class AdminService {
   constructor(
     private readonly database: TursoService,
-    private readonly installationPayments: InstallationPaymentsService
+    private readonly installationPayments: InstallationPaymentsService,
+    private readonly firebase: FirebaseAdminService
   ) {}
 
   private async latestSubscription(organizationId: string): Promise<SubscriptionRow | null> {
@@ -154,14 +157,23 @@ export class AdminService {
     const application = applicationResult.rows[0] as unknown as {
       id: string; auth_user_id: string; email: string; owner_name: string; business_name: string;
       phone: string; gstin: string | null; state: string | null; address: string | null; preferred_language: string;
-      installation_payment_method: string | null; installation_package_code: string | null;
+      installation_payment_method: string | null; installation_package_code: string | null; installation_amount: number | null;
     } | undefined;
     if (!application) throw new NotFoundException('Owner application not found or already reviewed');
+    const account = await this.firebase.auth().getUser(application.auth_user_id).catch((error: { code?: string }) => {
+      if (error.code === 'auth/user-not-found') throw new BadRequestException('The applicant account no longer exists.');
+      throw new ServiceUnavailableException('Could not confirm the applicant account. Try again shortly.');
+    });
+    if (account.disabled || !account.emailVerified || account.email?.trim().toLowerCase() !== application.email.trim().toLowerCase()) {
+      throw new BadRequestException('The applicant must verify the email on this application and have an active account before approval.');
+    }
+    let confirmedOrderId: string | null = null;
     if (application.installation_payment_method === 'CASHFREE') {
       const installationPayment = await this.installationPayments.refreshForApplication(applicationId);
-      if (installationPayment?.status !== 'PAID') {
+      if (installationPayment?.provider !== 'CASHFREE_PG' || installationPayment.status !== 'PAID' || !installationPayment.provider_order_id) {
         throw new BadRequestException('Confirm the Cashfree installation payment before approving this application.');
       }
+      confirmedOrderId = installationPayment.provider_order_id;
     }
     const planResult = values.accessMode === 'SUBSCRIPTION'
       ? await this.database.execute(`SELECT id FROM plans WHERE code = 'BASIC' AND active = 1 LIMIT 1`)
@@ -174,11 +186,26 @@ export class AdminService {
       .find(([code]) => code === application.installation_package_code)?.[1].printerType;
     const printerType = packagePrinterType ?? values.printerType;
     await this.database.transaction(async (tx) => {
-      await tx.execute({
+      const reviewed = await tx.execute({
         sql: `UPDATE owner_applications SET status = 'APPROVED', reviewed_by = ?, reviewed_at = ?, updated_at = ?
-              WHERE id = ? AND status = 'PENDING'`,
-        args: [adminUserId, startsAt.toISOString(), startsAt.toISOString(), applicationId]
+              WHERE id = ? AND status = 'PENDING' AND installation_package_code IS ?
+                AND installation_payment_method IS ? AND installation_amount IS ?
+                AND EXISTS (SELECT 1 FROM user_profiles WHERE firebase_uid = auth_user_id AND disabled = 0 AND email = owner_applications.email)
+                AND NOT EXISTS (SELECT 1 FROM organization_members WHERE user_id = auth_user_id)
+                AND NOT EXISTS (SELECT 1 FROM platform_admins WHERE user_id = auth_user_id)
+                AND (installation_payment_method IS NOT 'CASHFREE' OR EXISTS (
+                  SELECT 1 FROM installation_checkout_sessions
+                  WHERE application_id = owner_applications.id AND provider = 'CASHFREE_PG' AND status = 'PAID'
+                    AND amount = installation_amount AND currency = 'INR' AND provider_order_id = ?
+                    AND length(provider_payment_id) > 0 AND json_extract(metadata, '$.mode') = ?
+                ))`,
+        args: [adminUserId, startsAt.toISOString(), startsAt.toISOString(), applicationId,
+          application.installation_package_code, application.installation_payment_method, application.installation_amount,
+          confirmedOrderId, confirmedOrderId ? getRuntimeConfig().cashfreeEnv : null]
       });
+      if (reviewed.rowsAffected !== 1) {
+        throw new ConflictException('The application, account, or installation payment changed. Refresh before approving.');
+      }
       await tx.execute({
         sql: `INSERT INTO organizations(id, name, slug, status, owner_user_id, gstin, phone, email, address, state, preferred_language)
               VALUES (?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, ?)`,
@@ -213,7 +240,9 @@ export class AdminService {
   }
 
   async reject(applicationId: string, adminUserId: string, note: string) {
-    const cleanNote = z.string().trim().max(500).parse(note ?? '');
+    const parsed = z.string().trim().max(500).safeParse(note ?? '');
+    if (!parsed.success) throw new BadRequestException('Invalid rejection note');
+    const cleanNote = parsed.data;
     const now = new Date().toISOString();
     const application = await this.database.execute(
       `SELECT id FROM owner_applications WHERE id = ? AND status = 'PENDING' LIMIT 1`,
@@ -244,10 +273,13 @@ export class AdminService {
     await this.database.transaction(async tx => {
       const update = await tx.execute({
         sql: `UPDATE owner_applications SET status = 'REJECTED', admin_note = ?, reviewed_by = ?, reviewed_at = ?, updated_at = ?
-              WHERE id = ? AND status = 'PENDING'`,
+              WHERE id = ? AND status = 'PENDING' AND NOT EXISTS (
+                SELECT 1 FROM installation_checkout_sessions WHERE application_id = owner_applications.id
+                  AND (status IN ('PAID', 'COLLECTED') OR (provider = 'CASHFREE_PG' AND status = 'CREATED'))
+              )`,
         args: [cleanNote || null, adminUserId, now, now, applicationId]
       });
-      if (!update.rowsAffected) throw new NotFoundException('Owner application not found or already reviewed');
+      if (!update.rowsAffected) throw new ConflictException('The application or installation payment changed. Refresh before rejecting.');
       await tx.execute({
         sql: `UPDATE installation_checkout_sessions SET status = 'CLOSED', updated_at = ?
               WHERE application_id = ? AND status IN ('DUE', 'CREATED')`,
@@ -335,7 +367,7 @@ export class AdminService {
     if (!parsed.success) throw new BadRequestException('Invalid restore request');
     const subscription = await this.latestSubscription(organizationId);
     if (!subscription) throw new BadRequestException('No subscription exists for this organization');
-    if (subscription.ends_at && new Date(subscription.ends_at).getTime() <= Date.now()) {
+    if (!subscription.ends_at || !(new Date(subscription.ends_at).getTime() > Date.now())) {
       throw new BadRequestException('Access period has expired. Extend access before restoring this organization.');
     }
     const restoredStatus = subscription.plan_id ? 'ACTIVE' : 'TRIAL';

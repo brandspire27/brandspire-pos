@@ -11,14 +11,37 @@ const client=createClient({url:'file::memory:'});
 let failWrite=false;
 const database={execute:(sql,args=[])=>client.execute({sql,args}),async transaction(work){const tx=await client.transaction('write');try{const out=await work({execute:async query=>{if(failWrite&&query.sql.includes('INSERT INTO payment_transactions'))throw Error('simulated disk failure');return tx.execute(query);}});await tx.commit();return out;}catch(e){await tx.rollback();throw e;}finally{tx.close();}}};
 let status='ACTIVE',amount=100,currency='INR',paymentStatus='SUCCESS',providerDown=false;
-let requests=[], createRequests=[], loseCreateResponse=false;
-const provider={isConfigured:()=>true,getEnvironment:()=> 'sandbox',request:async(path,init)=>{requests.push(path);if(providerDown)throw Error('provider unavailable');if(init){const body=JSON.parse(init.body);createRequests.push({key:init.headers['x-idempotency-key'],body:init.body});if(loseCreateResponse){loseCreateResponse=false;throw Error('lost create response');}assert.equal(body.order_amount,amount);return {order_id:body.order_id,payment_session_id:'session_'+body.order_id};}const orderId=path.split('/')[2];return path.endsWith('/payments')?[{cf_payment_id:'pay_'+orderId,payment_status:paymentStatus,payment_amount:amount,payment_currency:currency,payment_time:'2026-11-13T00:00:00Z'}]:{order_id:orderId,order_status:status,order_amount:amount,order_currency:currency};}};
+let requests=[], createRequests=[], loseCreateResponse=false, paymentOverrides={}, createOrderOverrides={};
+const provider={
+ isConfigured:()=>true, getEnvironment:()=> 'sandbox',
+ async request(path,init) {
+   requests.push(path);
+   if(providerDown)throw Error('provider unavailable');
+   if(init){
+     const body=JSON.parse(init.body);
+     createRequests.push({key:init.headers['x-idempotency-key'],body:init.body});
+     if(loseCreateResponse){loseCreateResponse=false;throw Error('lost create response');}
+     assert.equal(body.order_amount,amount);
+     return {order_id:body.order_id,order_status:'ACTIVE',order_amount:body.order_amount,order_currency:body.order_currency,
+       payment_session_id:'session_'+body.order_id,...createOrderOverrides};
+   }
+   const orderId=path.split('/')[2];
+   return path.endsWith('/payments') ? [{cf_payment_id:'pay_'+orderId,order_id:orderId,is_captured:true,
+     payment_status:paymentStatus,payment_amount:amount,payment_currency:currency,payment_time:'2026-11-13T00:00:00Z',...paymentOverrides}]
+     : {order_id:orderId,order_status:status,order_amount:amount,order_currency:currency};
+ }
+};
 try{
  await applyMigrations(client,fileURLToPath(new URL('../migrations',import.meta.url)));
  await database.execute("INSERT INTO user_profiles(firebase_uid,email) VALUES ('owner','owner@example.test')");
  await database.execute("INSERT INTO organizations(id,name,slug,owner_user_id,phone) VALUES ('org','Test','test','owner','9876543210')");
  await database.execute("INSERT INTO plans(id,code,name,monthly_price,yearly_price) VALUES ('plan','TEST','Test',100,1000)");
  const service=new CashfreeOrdersService(database,provider);
+ createOrderOverrides={order_amount:99};
+ await assert.rejects(service.checkout('org','owner','owner@example.test','plan','MONTHLY'),/mismatch/);
+ assert.equal((await database.execute('SELECT provider_session_id FROM subscription_checkout_sessions')).rows[0].provider_session_id,null,
+   'unmatched checkout details never return or persist a provider session');
+ createOrderOverrides={};
  const checkout=await service.checkout('org','owner','owner@example.test','plan','MONTHLY');
  const order=checkout.orderId;
  const duplicate=await service.checkout('org','owner','owner@example.test','plan','MONTHLY');
@@ -31,6 +54,12 @@ try{
  amount=100;currency='USD';await assert.rejects(service.verify('org','owner',order),/mismatch/);
  currency='INR';paymentStatus='FAILED';await assert.rejects(service.verify('org','owner',order),/not confirmed/);
  paymentStatus='SUCCESS';
+ for(const badRecord of [{order_id:'other-order'},{is_captured:false},{is_captured:undefined},{payment_amount:99.999},{cf_payment_id:''}]){
+   paymentOverrides=badRecord;
+   await assert.rejects(service.verify('org','owner',order),/not confirmed/);
+   assert.equal((await database.execute('SELECT count(*) AS n FROM subscriptions')).rows[0].n,0);
+ }
+ paymentOverrides={};
  const body=Buffer.from(JSON.stringify({type:'PAYMENT_SUCCESS_WEBHOOK',data:{order:{order_id:order}}}));
  status='ACTIVE';
  await assert.rejects(service.webhook(body),/confirmation is pending/);
@@ -114,9 +143,14 @@ try{
  const sandboxOnlyOrder=await service.checkout('org','owner','owner@example.test','plan','MONTHLY');
  require('../dist/config/runtime-config.js').getRuntimeConfig().appEnv='production';
  const before=(await database.execute('SELECT count(*) AS n FROM subscriptions')).rows[0].n;
- assert.equal((await service.verify('org','owner',sandboxOnlyOrder.orderId)).providerStatus,'TEST_PAYMENT_SUCCESS');
+ const requestCount=requests.length;
+ await assert.rejects(service.checkout('org','owner','owner@example.test','plan','MONTHLY'),/unavailable in this environment/);
+ await assert.rejects(service.verify('org','owner',sandboxOnlyOrder.orderId),/unavailable in this environment/);
+ await assert.rejects(service.verify('org','owner',order),/unavailable in this environment/);
+ assert.deepEqual(await service.recoverPending(),{checked:0,recovered:0,failed:0});
+ assert.equal(requests.length,requestCount,'wrong-environment checkout, verification and recovery do not reach Cashfree');
  assert.equal((await database.execute('SELECT count(*) AS n FROM subscriptions')).rows[0].n,before);
  process.env.CASHFREE_CLIENT_SECRET='test-secret';const verifier=new CashfreeService(database);
  assert.equal(verifier.verifyWebhookSignature(body,'123','forged'),false);
- console.log('Cashfree PG passed: ownership, pending/failed, amount/currency, atomic rollback, failed webhook retry, duplicates, renewal carryover, calendar dates, legacy mandate ignored, signature rejection, checkout reuse, lost-response replay, background recovery.');
+ console.log('Cashfree PG passed: ownership, captured payment/order identity, exact amount/currency, environment isolation, atomic rollback, webhook retry, duplicates, renewal, legacy mandate ignored, signature rejection, and recovery.');
 }finally{client.close();}

@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, UnauthorizedException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { FirebaseRequest } from '../common/firebase-auth.guard';
@@ -41,67 +41,76 @@ export class AuthService {
   async submitOwnerApplication(request: FirebaseRequest, input: unknown) {
     const parsed = applicationSchema.safeParse(input);
     if (!parsed.success) throw new BadRequestException(parsed.error.issues[0]?.message ?? 'Invalid owner application');
+    const { firebaseUid: userId, firebaseEmail: email } = request;
+    if (!userId || !email) throw new UnauthorizedException('Sign in to submit the application.');
     const values = parsed.data;
     const packageDetails = installationPackages[values.installationPackageCode];
-    const existing = await this.database.execute(
-      `SELECT id, status, installation_package_code, installation_payment_method
-       FROM owner_applications WHERE auth_user_id = ? LIMIT 1`,
-      [request.firebaseUid!]
-    );
-    if (existing.rows.length) {
+    return this.database.transaction(async (tx) => {
+      const disabled = await tx.execute({
+        sql: `SELECT 1 FROM user_profiles WHERE firebase_uid = ? AND disabled = 1 LIMIT 1`,
+        args: [userId]
+      });
+      if (disabled.rows.length) throw new UnauthorizedException('Account is disabled');
+      const assignedAccount = await tx.execute({
+        sql: `SELECT 1 FROM organization_members WHERE user_id = ?
+              UNION ALL SELECT 1 FROM platform_admins WHERE user_id = ? LIMIT 1`,
+        args: [userId, userId]
+      });
+      if (assignedAccount.rows.length) {
+        throw new ConflictException('Use a separate owner account to apply for a new shop. This sign-in is already linked to a workspace.');
+      }
+      const existing = await tx.execute({
+        sql: `SELECT id, status, installation_package_code, installation_payment_method
+              FROM owner_applications WHERE auth_user_id = ? LIMIT 1`,
+        args: [userId]
+      });
       const current = existing.rows[0] as unknown as {
         id: string; status: string; installation_package_code: string | null; installation_payment_method: string | null;
-      };
-      if (current.status !== 'PENDING') throw new BadRequestException('This owner application has already been reviewed.');
-      if (current.installation_package_code) {
-        if (current.installation_package_code !== values.installationPackageCode ||
-            current.installation_payment_method !== values.installationPaymentMethod) {
-          throw new BadRequestException('This application already has a printer package and payment choice. Continue from your application status page.');
+      } | undefined;
+      if (current) {
+        if (current.status !== 'PENDING') throw new BadRequestException('This owner application has already been reviewed.');
+        if (current.installation_package_code) {
+          if (current.installation_package_code !== values.installationPackageCode ||
+              current.installation_payment_method !== values.installationPaymentMethod) {
+            throw new ConflictException('This application already has a printer package and payment choice. Continue from your application status page.');
+          }
+          return { applicationId: current.id, alreadySubmitted: true };
         }
-        return { applicationId: current.id, alreadySubmitted: true };
-      }
-      await this.database.transaction(async tx => {
-        await tx.execute({
+        const updated = await tx.execute({
           sql: `UPDATE owner_applications SET installation_package_code = ?, installation_amount = ?,
                 installation_payment_method = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                WHERE id = ? AND status = 'PENDING'`,
+                WHERE id = ? AND status = 'PENDING' AND installation_package_code IS NULL
+                  AND installation_payment_method IS NULL`,
           args: [values.installationPackageCode, packageDetails.amount, values.installationPaymentMethod, current.id]
         });
-        if (values.installationPaymentMethod === 'CASH_ON_INSTALLATION') {
-          await tx.execute({
-            sql: `INSERT INTO installation_checkout_sessions
-                  (id, application_id, provider, amount, currency, status)
-                  VALUES (?, ?, 'CASH_ON_INSTALLATION', ?, 'INR', 'DUE')`,
-            args: [randomUUID(), current.id, packageDetails.amount]
-          });
-        }
-      });
-      return { applicationId: current.id, alreadySubmitted: true };
-    }
-    const now = new Date().toISOString();
-    const id = randomUUID();
-    await this.database.transaction(async (tx) => {
-      await tx.execute({
-        sql: `INSERT INTO user_profiles(firebase_uid, email, display_name) VALUES (?, ?, ?)
-              ON CONFLICT(firebase_uid) DO UPDATE SET email = excluded.email, display_name = excluded.display_name,
-              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`,
-        args: [request.firebaseUid!, request.firebaseEmail!, values.ownerName]
-      });
-      await tx.execute({
-        sql: `INSERT INTO owner_applications(
-          id, auth_user_id, email, owner_name, business_name, phone, business_type, gstin, state, address,
-          preferred_language, terms_version, terms_accepted_at, status, installation_package_code,
-          installation_amount, installation_payment_method
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)`,
-        args: [id, request.firebaseUid!, request.firebaseEmail!, values.ownerName, values.businessName, values.phone,
-          values.businessType || null, values.gstin.toUpperCase() || null, values.state, values.address,
-          values.preferredLanguage, values.termsVersion, now, values.installationPackageCode, packageDetails.amount,
-          values.installationPaymentMethod]
-      });
-      await tx.execute({
-        sql: `INSERT INTO terms_acceptances(id, user_id, application_id, terms_version, accepted_at) VALUES (?, ?, ?, ?, ?)`,
-        args: [randomUUID(), request.firebaseUid!, id, values.termsVersion, now]
-      });
+        if (updated.rowsAffected !== 1) throw new ConflictException('The application changed. Reload its status before continuing.');
+      }
+      const id = current?.id ?? randomUUID();
+      const now = new Date().toISOString();
+      if (!current) {
+        const profile = await tx.execute({
+          sql: `INSERT INTO user_profiles(firebase_uid, email, display_name) VALUES (?, ?, ?)
+                ON CONFLICT(firebase_uid) DO UPDATE SET email = excluded.email, display_name = excluded.display_name,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE user_profiles.disabled = 0`,
+          args: [userId, email, values.ownerName]
+        });
+        if (profile.rowsAffected !== 1) throw new UnauthorizedException('Account is disabled');
+        await tx.execute({
+          sql: `INSERT INTO owner_applications(
+                  id, auth_user_id, email, owner_name, business_name, phone, business_type, gstin, state, address,
+                  preferred_language, terms_version, terms_accepted_at, status, installation_package_code,
+                  installation_amount, installation_payment_method
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)`,
+          args: [id, userId, email, values.ownerName, values.businessName, values.phone,
+            values.businessType || null, values.gstin.toUpperCase() || null, values.state, values.address,
+            values.preferredLanguage, values.termsVersion, now, values.installationPackageCode, packageDetails.amount,
+            values.installationPaymentMethod]
+        });
+        await tx.execute({
+          sql: `INSERT INTO terms_acceptances(id, user_id, application_id, terms_version, accepted_at) VALUES (?, ?, ?, ?, ?)`,
+          args: [randomUUID(), userId, id, values.termsVersion, now]
+        });
+      }
       if (values.installationPaymentMethod === 'CASH_ON_INSTALLATION') {
         await tx.execute({
           sql: `INSERT INTO installation_checkout_sessions
@@ -110,8 +119,8 @@ export class AuthService {
           args: [randomUUID(), id, packageDetails.amount]
         });
       }
+      return { applicationId: id, alreadySubmitted: Boolean(current) };
     });
-    return { applicationId: id, alreadySubmitted: false };
   }
 
   async ownerApplication(uid: string) {

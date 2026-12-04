@@ -38,6 +38,7 @@ export class OwnerController {
 
   @Post('assist/insights')
   async businessInsightsAsk(@Req() request: OwnerRequest, @Body() body: unknown) {
+    await this.ownerService.assertOperationalAccess(request.organizationId!);
     return { success: true, data: await this.businessInsights.ask(request.organizationId!, request.ownerUserId!, body) };
   }
 

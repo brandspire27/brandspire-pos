@@ -7,7 +7,7 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     const ctx = host.switchToHttp();
     const response = ctx.getResponse<any>();
     const request = ctx.getRequest<any>();
-    const requestId = String(request?.requestId ?? request?.headers?.['x-request-id'] ?? 'unknown');
+    const requestId = String(request?.requestId ?? 'unknown');
 
     const isHttp = exception instanceof HttpException;
     const status = isHttp ? exception.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
@@ -30,11 +30,11 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       level: status >= 500 ? 'error' : 'warn',
       requestId,
       method: request?.method,
-      path: request?.originalUrl ?? request?.url,
+      route: request?.route?.path,
       status,
       error: exception instanceof Error ? exception.name : 'UnknownError'
     };
-    if (status >= 500) console.error('[request]', log, exception instanceof Error ? exception.stack : exception);
+    if (status >= 500) console.error('[request]', log);
     else console.warn('[request]', log);
 
     response.status(status).json({

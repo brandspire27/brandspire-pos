@@ -11,7 +11,6 @@ async function bootstrap() {
   // rawBody keeps Cashfree webhook signature verification bound to the exact bytes received.
   const config = getRuntimeConfig();
   const app = await NestFactory.create<NestExpressApplication>(AppModule, { rawBody: true });
-  app.useBodyParser('json', { limit: '4mb' });
 
   const httpInstance = app.getHttpAdapter().getInstance();
   if (typeof httpInstance?.disable === 'function') httpInstance.disable('x-powered-by');
@@ -24,14 +23,14 @@ async function bootstrap() {
   });
 
   app.use((req: any, res: any, next: any) => {
-    const incoming = req.headers?.['x-request-id'];
-    const requestId = typeof incoming === 'string' && incoming.trim() ? incoming.trim().slice(0, 128) : randomUUID();
+    const requestId = randomUUID();
     req.requestId = requestId;
     res.setHeader('x-request-id', requestId);
     next();
   });
 
   app.use(createSecurityMiddleware(config.appEnv));
+  app.useBodyParser('json', { limit: '4mb', inflate: false });
 
   app.useGlobalFilters(new GlobalExceptionFilter());
 

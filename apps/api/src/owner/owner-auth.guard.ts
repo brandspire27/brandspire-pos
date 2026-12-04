@@ -28,7 +28,7 @@ export class OwnerAuthGuard implements CanActivate {
        JOIN user_profiles u ON u.firebase_uid = m.user_id
        JOIN organizations o ON o.id = m.organization_id
        WHERE m.user_id = ? AND m.role = 'OWNER' AND m.active = 1
-         AND u.disabled = 0 LIMIT 1`,
+         AND u.disabled = 0 AND o.status IN ('ACTIVE', 'SUSPENDED') LIMIT 1`,
       [decoded.uid]
     );
     const membership = result.rows[0] as unknown as { organization_id: string; role: 'OWNER' | 'STAFF' } | undefined;
