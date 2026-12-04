@@ -1693,3 +1693,12 @@ button { min-height: 44px; }
   body .form-error strong,
   body .assist-warning strong { color: CanvasText; }
 }
+
+/* Keep long catalogue names inside a receipt and totals together across pages. */
+.receipt-table { table-layout: fixed; }
+.receipt-table th:first-child { width: 43%; }
+.receipt-table td { overflow-wrap: anywhere; vertical-align: top; }
+@media print {
+  .receipt-table tr, .receipt-summary, .receipt-footer { break-inside: avoid; }
+  .receipt-table thead { display: table-header-group; }
+}

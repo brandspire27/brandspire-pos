@@ -24,6 +24,8 @@ import { mergeVoiceBill,voiceBillReview } from '@/lib/voice-bill-review';
 import QuantityInput from './QuantityInput';
 import BillPriceInput from './BillPriceInput';
 import { billUnitPrice, billItemInput } from '@/lib/billing-price';
+import { readPrinterPreferences, savePrinterPreferences } from '@/lib/printer-preferences';
+import { prepareBillSubmission, originalBillInput, canReleaseBillSubmission, type PendingBillSubmission } from '@/lib/bill-submission';
 import { billingQuantity } from '@/lib/billing-quantity';
 
 type Product={id:string;name:string;sku:string|null;barcode:string|null;selling_price:number;tax_rate:number;tax_inclusive:boolean;stock:number;unit:string};
@@ -80,7 +82,7 @@ export default function BillingWorkspace({portal}:Props){
     setCustomerDetails(value);
     if(value.name.trim()||value.phone.trim())setCustomerId('');
   },[]);
-  const [selectedPrinter,setPrintTarget]=useState<'sc03'|'system'>('sc03');
+  const [selectedPrinter,setPrintTarget]=useState<'sc03'|'system'>('system');
   const [bluetoothPrinting,setBluetoothPrinting]=useState(false);
   const printTarget=bluetoothPrinting?selectedPrinter:'system';
   const [barcodeDraft,setBarcodeDraft]=useState<{barcode:string;name:string;nonce:number}>();
@@ -97,7 +99,7 @@ export default function BillingWorkspace({portal}:Props){
   const[amountPaid,setAmountPaid]=useState('');
   const[policy,setPolicy]=useState<BillingPolicy>({allowStaffDiscount:false,staffDiscountLimit:0,defaultPayment:'CASH'});
   const[creating,setCreating]=useState(false);
-  const pendingInvoice=useRef<{fingerprint:string;id:string}|null>(null);
+  const pendingInvoice=useRef<PendingBillSubmission|null>(null);
   const submitting=useRef(false);
   const workspaceUid=useRef<string|null>(null);
   const[error,setError]=useState('');
@@ -109,6 +111,7 @@ export default function BillingWorkspace({portal}:Props){
   const recoveryStorageKey=useRef<string|null>(null);
   useEffect(()=>{
     const supported=supportsSc03Printing();
+    setPrintTarget(readPrinterPreferences().target);
     setBluetoothPrinting(supported);
     if(!supported)return;
     let active=true;
@@ -314,15 +317,35 @@ export default function BillingWorkspace({portal}:Props){
     }
   }
 
-  async function createBill(items=cart, fromAssistant=false, printAfterSave=false){
+  async function createBill(items=cart, fromAssistant=false, printAfterSave=false, retryOriginal=false){
+    if(pendingInvoice.current && pendingInvoice.current.sent!==false && !retryOriginal){
+      const message=tr("Confirm the previous bill using Retry original bill first.","पहले मूल बिल दोबारा भेजकर पिछले बिल की पुष्टि करें।","Pehle Retry original bill se pichhle bill ki pushti karein.");
+      setError(message);if(fromAssistant)throw new Error(message);return;
+    }
     if(recovery){setError(tr("Restore the saved draft before creating a new bill.","नया बिल बनाने से पहले पिछला अधूरा बिल खोलें।","Naya bill banane se pehle pichhla adhoora bill kholein."));if(fromAssistant)throw new Error(tr("Restore the saved draft first.","पहले अधूरा बिल खोलें।","Pehle adhoora bill kholein."));return;}
-    if(!org||items.length===0||submitting.current){if(fromAssistant)throw new Error(tr("Wait for the current bill to finish.","मौजूदा बिल पूरा होने तक रुकें।","Abhi ka bill poora hone tak rukein."));return;}
-    if(hasInvalidPrices){setError(tr('Check the item prices before saving.','सेव करने से पहले सामान की कीमत जाँचें।','Save karne se pehle item prices check karein.'));if(fromAssistant)throw new Error('Check the item prices before saving.');return;}
+    if(!org||(!retryOriginal&&items.length===0)||submitting.current){if(fromAssistant)throw new Error(tr("Wait for the current bill to finish.","मौजूदा बिल पूरा होने तक रुकें।","Abhi ka bill poora hone tak rukein."));return;}
+    if(hasInvalidPrices&&!retryOriginal){setError(tr('Check the item prices before saving.','सेव करने से पहले सामान की कीमत जाँचें।','Save karne se pehle item prices check karein.'));if(fromAssistant)throw new Error('Check the item prices before saving.');return;}
     submitting.current=true;
     draftGeneration.current++;
     setCreating(true);setError('');setSuccess(null);
     const paid=amountPaid===''?null:Number(amountPaid);
+    const previouslyUncertain=!!pendingInvoice.current && pendingInvoice.current.sent!==false;
+    let requestStarted=false;
     try {
+      // Open the Bluetooth chooser from the click, before a customer lookup or save can consume activation.
+      const printerReady = printAfterSave && printTarget === 'sc03' && navigator.onLine && !offlineLoaded
+        ? (async () => {
+            try { await connectSc03Printer(); setPrinterNotice(''); return true; }
+            catch { return false; }
+          })()
+        : undefined;
+      let input:Record<string,unknown>;
+      if(retryOriginal){
+        if(!pendingInvoice.current)throw new Error('No pending bill to retry.');
+        if(!navigator.onLine||offlineLoaded)throw new Error(tr('Reconnect and reload to confirm the original bill.','मूल बिल की पुष्टि के लिए इंटरनेट जोड़कर पेज दोबारा खोलें।','Original bill confirm karne ke liye internet jodkar reload karein.'));
+        if(!workspaceUid.current||getFirebaseAuth().currentUser?.uid!==workspaceUid.current)throw new Error('Your login changed. Reload before billing.');
+        input=originalBillInput(pendingInvoice.current);
+      }else{
       if(!Number.isFinite(Number(serviceCharge))||Number(serviceCharge)<0||!Number.isFinite(Number(serviceChargeTaxRate))||Number(serviceChargeTaxRate)<0||Number(serviceChargeTaxRate)>100)throw new Error(tr('Enter a valid service charge and GST rate.','सही सेवा शुल्क और GST दर भरें।','Sahi service charge aur GST rate bharein.'));
       if(Number(serviceCharge)>0&&!policy.serviceCharges)throw new Error(tr('Service charges are not available yet. Reconnect and refresh.','सेवा शुल्क अभी उपलब्ध नहीं है। इंटरनेट जोड़कर रिफ्रेश करें।','Service charges abhi available nahi hain. Internet jodkar refresh karein.'));
       if(!workspaceUid.current||getFirebaseAuth().currentUser?.uid!==workspaceUid.current)throw new Error(tr("Your login changed. Reload before billing.","आपका लॉगिन बदल गया। बिल बनाने से पहले पेज दोबारा खोलें।","Aapka login badal gaya. Bill banane se pehle page dobara kholein."));
@@ -331,13 +354,6 @@ export default function BillingWorkspace({portal}:Props){
       const customerPhone=customerDetails.phone.replace(/[\s().-]/g,'');
       if(Boolean(customerName)!==Boolean(customerPhone))throw new Error(tr("Enter both the customer name and mobile number, or leave both blank for Walk-in.","ग्राहक का नाम और मोबाइल नंबर दोनों भरें, या Walk-in के लिए दोनों खाली छोड़ें।","Customer ka naam aur mobile number dono bharein, ya Walk-in ke liye dono khaali chhodein."));
       if(customerPhone&&!/^\+?\d{7,15}$/.test(customerPhone))throw new Error(tr("Check the mobile number: use 7–15 digits.","मोबाइल नंबर जाँचें: 7–15 अंक लिखें।","Mobile number check karein: 7–15 ank likhein."));
-      // Open the Bluetooth chooser from the click, before a customer lookup or save can consume activation.
-      const printerReady = printAfterSave && printTarget === 'sc03' && navigator.onLine && !offlineLoaded
-        ? (async () => {
-            try { await connectSc03Printer(); setPrinterNotice(''); return true; }
-            catch { return false; }
-          })()
-        : undefined;
       const invoiceCustomerDetails=customerName?{name:customerName,phone:customerPhone}:undefined;
       const invoiceCustomerId=invoiceCustomerDetails?null:customerId||null;
       if(customerName){
@@ -360,7 +376,7 @@ export default function BillingWorkspace({portal}:Props){
           // customer, and this keeps the bill ID stable if a previous response was lost.
         }
       }
-      const input={
+      input={
         customerId:invoiceCustomerId,
         customerDetails:invoiceCustomerDetails,
         items:items.map(billItemInput),
@@ -370,8 +386,8 @@ export default function BillingWorkspace({portal}:Props){
         paymentMethod,
         amountPaid:paid
       };
-      const fingerprint=JSON.stringify(input);
-      if(pendingInvoice.current?.fingerprint!==fingerprint)pendingInvoice.current={fingerprint,id:crypto.randomUUID()};
+      }
+      pendingInvoice.current=prepareBillSubmission(pendingInvoice.current,input,()=>crypto.randomUUID());
       if(!recoveryStorageKey.current)throw new Error(tr("Device recovery is not ready. Please reload and sign in again.","डिवाइस रिकवरी तैयार नहीं है। पेज दोबारा खोलकर साइन इन करें।","Device recovery taiyar nahi hai. Page dobara kholkar sign in karein."));
       saveRecovery(recoveryStorageKey.current,{...snapshot(),cart:items,pendingInvoice:pendingInvoice.current});
       const offlineKey=recoveryStorageKey.current;
@@ -389,6 +405,9 @@ export default function BillingWorkspace({portal}:Props){
       }
       if((await pendingBills(offlineKey)).length)throw new Error(tr("Sync pending device bills before creating an online bill so stock stays correct.","स्टॉक सही रखने के लिए ऑनलाइन बिल बनाने से पहले डिवाइस के बाकी बिल सिंक करें।","Stock sahi rakhne ke liye online bill banane se pehle device ke baaki bills sync karein."));
       const uid=getFirebaseAuth().currentUser?.uid;if(uid)clearOfflineWorkspace(uid);
+      pendingInvoice.current={...pendingInvoice.current,sent:true};
+      saveRecovery(recoveryStorageKey.current,{...snapshot(),cart:items,pendingInvoice:pendingInvoice.current});
+      requestStarted=true;
       const response=await createInvoice({...input,clientInvoiceId:pendingInvoice.current.id});
       try{clearRecovery(recoveryStorageKey.current);}catch{setStorageError(tr("Bill saved, but the local recovery copy could not be cleared. Retry will use the same invoice ID.","बिल सेव हो गया, लेकिन डिवाइस की रिकवरी कॉपी नहीं हट सकी। दोबारा कोशिश में वही बिल आईडी उपयोग होगी।","Bill save ho gaya, lekin device ki recovery copy nahi hat saki. Dobara koshish mein wahi bill ID use hogi."));}
       pendingInvoice.current=null;
@@ -418,6 +437,11 @@ export default function BillingWorkspace({portal}:Props){
         }
       }
     } catch (reason) {
+      if(canReleaseBillSubmission(previouslyUncertain,requestStarted,reason)){
+        pendingInvoice.current=null;
+        try{if(recoveryStorageKey.current)saveRecovery(recoveryStorageKey.current,{...snapshot(),cart:items,pendingInvoice:null});}catch{setStorageError(tr('Draft storage is unavailable. Keep this page open.','ड्राफ्ट स्टोरेज उपलब्ध नहीं है। यह पेज खुला रखें।','Draft storage available nahi hai. Yeh page khula rakhein.'));}
+      }
+      if(pendingInvoice.current)setCart(items);
       setError(reason instanceof Error?reason.message:tr("Bill could not be created. Please check stock/network and retry.","बिल नहीं बन सका। स्टॉक और इंटरनेट जाँचकर दोबारा कोशिश करें।","Bill nahi ban saka. Stock aur internet check karke dobara koshish karein."));
       if(fromAssistant)throw reason;
     } finally {
@@ -450,7 +474,7 @@ export default function BillingWorkspace({portal}:Props){
           <div className="payment-methods" aria-label={t.paymentMethod}>{['CASH','UPI','CARD','CREDIT'].map(method=><button type="button" aria-pressed={paymentMethod===method} className={paymentMethod===method?'active':''} key={method} onClick={()=>setPaymentMethod(method)}>{method==='CASH'?tr('Cash','नकद','Cash'):method==='CREDIT'?tr('Credit','उधार','Udhaar'):method==='CARD'?tr('Card','कार्ड','Card'):method}</button>)}</div>
           <div className="field"><label>{t.amountPaid} <span className="muted">({t.amountPaidHint})</span></label><input className="input" type="number" inputMode="decimal" min="0" step="0.01" placeholder={paymentMethod==='CREDIT'?'0':estimated.total.toFixed(2)} value={amountPaid} onChange={e=>setAmountPaid(e.target.value)}/></div>
         </div>);
-  const printerOptions=(<><div className="field"><label htmlFor="billing-printer">{tr('Print to','प्रिंटर चुनें','Printer chunein')}</label><select id="billing-printer" className="select" value={printTarget} onChange={e=>setPrintTarget(e.target.value as 'sc03'|'system')}>{bluetoothPrinting&&<option value="sc03">{tr('SC03h Bluetooth mini printer','SC03h ब्लूटूथ मिनी प्रिंटर','SC03h Bluetooth mini printer')}</option>}<option value="system">{tr('System printer / PDF','सिस्टम प्रिंटर / PDF','System printer / PDF')}</option></select>{!bluetoothPrinting&&<small className="muted">{tr('Direct Bluetooth is unavailable in this browser. Use system printing or save a PDF.','इस ब्राउज़र में सीधे Bluetooth प्रिंट उपलब्ध नहीं है। सिस्टम प्रिंट या PDF चुनें।','Is browser mein direct Bluetooth print available nahi hai. System print ya PDF use karein.')}</small>}</div>
+  const printerOptions=(<><a className="btn" href={`/printer-test?lang=${language}&portal=${portal}`}>{tr("Printer setup & test","प्रिंटर सेटअप और जाँच","Printer setup aur test")}</a><div className="field"><label htmlFor="billing-printer">{tr('Print to','प्रिंटर चुनें','Printer chunein')}</label><select id="billing-printer" className="select" value={printTarget} onChange={e=>{const target=e.target.value as 'sc03'|'system';setPrintTarget(target);savePrinterPreferences({target});}}>{bluetoothPrinting&&<option value="sc03">{tr('SC03h Bluetooth mini printer','SC03h ब्लूटूथ मिनी प्रिंटर','SC03h Bluetooth mini printer')}</option>}<option value="system">{tr('System printer / PDF','सिस्टम प्रिंटर / PDF','System printer / PDF')}</option></select>{!bluetoothPrinting&&<small className="muted">{tr('Direct Bluetooth is unavailable in this browser. Use system printing or save a PDF.','इस ब्राउज़र में सीधे Bluetooth प्रिंट उपलब्ध नहीं है। सिस्टम प्रिंट या PDF चुनें।','Is browser mein direct Bluetooth print available nahi hai. System print ya PDF use karein.')}</small>}</div>
         {printerNotice&&<p role="status">{printerNotice}</p>}
         <div className="billing-print-guide"><span className="billing-print-guide-mark" aria-hidden="true">i</span><p><strong>{tr('Quick print guide','प्रिंट करने का तरीका','Print karne ka tareeka')}</strong><br/>{tr('Choose SC03 for direct Bluetooth printing or System/PDF for the browser dialog. Save & Print stores the bill first; if printing is interrupted, reopen the receipt instead of creating the bill again.','सीधे Bluetooth प्रिंट के लिए SC03 या ब्राउज़र डायलॉग के लिए System/PDF चुनें। Save & Print पहले बिल सेव करता है; प्रिंट रुकने पर नया बिल बनाने के बजाय रसीद फिर खोलें।','Direct Bluetooth print ke liye SC03 ya browser dialog ke liye System/PDF chunein. Save & Print pehle bill save karta hai; print ruk jaaye to naya bill banane ke bajay receipt dobara kholein.')}</p></div></>);
 
@@ -477,7 +501,8 @@ export default function BillingWorkspace({portal}:Props){
     {recoveryReady&&cart.length>0&&!storageError&&<p role="status">{tr('Draft saved on this device. The bill is final only after server confirmation.','अधूरा बिल इस डिवाइस पर सुरक्षित है। सर्वर की पुष्टि के बाद ही बिल पूरा होगा।','Adhoora bill is device par surakshit hai. Server ki pushti ke baad hi bill poora hoga.')}</p>}
     {error&&<div className="form-error" role="alert">{error}</div>}
     {success&&<div className="bill-success" role="status"><div><span>{t.billCreated}</span><h2>{success.invoiceNumber}</h2><p>{formatINR(success.total)} · {t.stockUpdated}</p></div><div className="hero-actions" style={{marginTop:0}}>{success.id&&<button className="btn btn-primary" onClick={()=>router.push(`${base}/invoice?id=${success.id}`)}>{tr('View receipt','रसीद देखें','Receipt dekhein')}</button>}<button className="btn" onClick={()=>setSuccess(null)}>{t.newBill}</button></div></div>}
-    {aiOpened&&<div hidden={billingMode!=='ai'}><PosAssist mode="bill" editableItemPrices={!!policy.editableItemPrices} active={billingMode==='ai'} onBusyChange={setAssistantBusy} onCatalogProduct={product=>setProducts(current=>mergeProducts(current,[product]))} getBillReview={(draft,hindi)=>voiceBillReview(mergeVoiceBill(cart,draft),{customer:customerDetails.name.trim()||customers.find(c=>c.id===customerId)?.name||(hindi?'बिना नाम के ग्राहक':'Walk-in'),customerId,customerPhone:customerDetails.phone,payment:paymentMethod,paid:amountPaid,discountType:effectiveType,discount:effectiveDiscount,serviceCharge:Number(serviceCharge||0),serviceChargeTaxRate:Number(serviceChargeTaxRate||0)},hindi)} printTargetLabel={printTarget==='sc03'?'SC03h Bluetooth':tr('System printer / PDF','सिस्टम प्रिंटर / PDF','System printer / PDF')} reviewContext={`${tr('Adds to current cart','मौजूदा बिल में जुड़ेंगे','Abhi ke bill mein judenge')} (${cart.length}). ${t.customer}: ${customerDetails.name.trim()||customers.find(c=>c.id===customerId)?.name||t.walkInCustomer}. ${t.payment}: ${paymentMethod}. ${t.amountPaid}: ${amountPaid||(paymentMethod==='CREDIT'?'0':tr('Full amount','पूरी रकम','Poori rakam'))}. ${t.discount}: ${effectiveDiscount}${effectiveType==='PERCENT'?'%':' INR'}. ${tr('Open Customer, payment & printer below to change these details.','इन्हें बदलने के लिए नीचे ग्राहक, भुगतान और प्रिंटर खोलें।','Inhein badalne ke liye neeche Customer, payment aur printer kholein.')}`} onConfirm={(draft, printAfterSave)=>{
+    {!recovery&&pendingInvoice.current&&<section className="card" role="status"><h2>{tr('Confirm the previous bill','पिछले बिल की पुष्टि करें','Pichhle bill ki pushti karein')}</h2><p>{tr('A save is awaiting confirmation. Retry sends the original bill once with the same reference. It does not create a second sale.','बिल सेव होने की पुष्टि बाकी है। दोबारा कोशिश में वही मूल बिल और पहचान भेजी जाएगी। दूसरी बिक्री नहीं बनेगी।','Bill save hone ki pushti baaki hai. Retry mein wahi original bill aur reference jayega. Doosri sale nahi banegi.')}</p><button type="button" className="btn btn-primary" disabled={creating} onClick={()=>void createBill(cart,false,false,true)}>{creating?tr('Checking…','जाँच रहे हैं…','Check ho raha hai…'):tr('Retry original bill','मूल बिल दोबारा भेजें','Retry original bill')}</button></section>}
+    {!pendingInvoice.current&&aiOpened&&<div hidden={billingMode!=='ai'}><PosAssist mode="bill" editableItemPrices={!!policy.editableItemPrices} active={billingMode==='ai'} onBusyChange={setAssistantBusy} onCatalogProduct={product=>setProducts(current=>mergeProducts(current,[product]))} getBillReview={(draft,hindi)=>voiceBillReview(mergeVoiceBill(cart,draft),{customer:customerDetails.name.trim()||customers.find(c=>c.id===customerId)?.name||(hindi?'बिना नाम के ग्राहक':'Walk-in'),customerId,customerPhone:customerDetails.phone,payment:paymentMethod,paid:amountPaid,discountType:effectiveType,discount:effectiveDiscount,serviceCharge:Number(serviceCharge||0),serviceChargeTaxRate:Number(serviceChargeTaxRate||0)},hindi)} printTargetLabel={printTarget==='sc03'?'SC03h Bluetooth':tr('System printer / PDF','सिस्टम प्रिंटर / PDF','System printer / PDF')} reviewContext={`${tr('Adds to current cart','मौजूदा बिल में जुड़ेंगे','Abhi ke bill mein judenge')} (${cart.length}). ${t.customer}: ${customerDetails.name.trim()||customers.find(c=>c.id===customerId)?.name||t.walkInCustomer}. ${t.payment}: ${paymentMethod}. ${t.amountPaid}: ${amountPaid||(paymentMethod==='CREDIT'?'0':tr('Full amount','पूरी रकम','Poori rakam'))}. ${t.discount}: ${effectiveDiscount}${effectiveType==='PERCENT'?'%':' INR'}. ${tr('Open Customer, payment & printer below to change these details.','इन्हें बदलने के लिए नीचे ग्राहक, भुगतान और प्रिंटर खोलें।','Inhein badalne ke liye neeche Customer, payment aur printer kholein.')}`} onConfirm={(draft, printAfterSave)=>{
       const next=mergeVoiceBill(cart,draft);
       return createBill(next,true,printAfterSave);
     }} onDraft={draft=>{
@@ -487,11 +512,11 @@ export default function BillingWorkspace({portal}:Props){
       setSuccess(null);setError('');
       setBillingMode('manual');
     }}/></div>}
-    {billingMode==='ai'&&<details className="card billing-ai-options">
+    {!pendingInvoice.current&&billingMode==='ai'&&<details className="card billing-ai-options">
       <summary>{tr('Customer, payment & printer','ग्राहक, भुगतान और प्रिंटर','Customer, payment aur printer')}</summary>
       {customerPanel}{paymentOptions}{printerOptions}
     </details>}
-    {billingMode==='manual'&&<>
+    {!pendingInvoice.current&&billingMode==='manual'&&<>
     {customerPanel}
     {online&&!offlineLoaded&&barcodeDraft&&<BillingQuickAdd
       key={barcodeDraft.nonce}

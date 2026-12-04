@@ -1,0 +1,14 @@
+import assert from 'node:assert/strict';
+import {readPrinterPreferences,savePrinterPreferences,printPageSize} from '../src/lib/printer-preferences.ts';
+assert.deepEqual(readPrinterPreferences(),{target:'system',format:'THERMAL_58MM'});
+const values=new Map();globalThis.window={localStorage:{getItem:k=>values.get(k)??null,setItem:(k,v)=>values.set(k,v)}};
+assert.equal(readPrinterPreferences('A4').format,'A4');
+values.set('bsp.sc03.device','paired-printer');assert.equal(readPrinterPreferences().target,'sc03');
+assert.equal(savePrinterPreferences({target:'system',format:'THERMAL_80MM'}),true);
+assert.deepEqual(readPrinterPreferences(),{target:'system',format:'THERMAL_80MM'});
+assert.equal(savePrinterPreferences({target:'sc03'}),true);assert.equal(readPrinterPreferences().format,'THERMAL_80MM');
+assert.equal(savePrinterPreferences({target:'unknown'}),false);
+values.set('brandspire.printer.preferences.v1','bad JSON');assert.equal(readPrinterPreferences().target,'system');
+window.localStorage.setItem=()=>{throw Error('Storage blocked');};assert.equal(savePrinterPreferences({target:'system'}),false);
+assert.equal(printPageSize('THERMAL_58MM'),'auto');assert.equal(printPageSize('THERMAL_80MM'),'auto');assert.equal(printPageSize('A4'),'A4');
+console.log('Printer preferences passed: system default, legacy SC03 pairing, device persistence, paper formats and unavailable storage.');

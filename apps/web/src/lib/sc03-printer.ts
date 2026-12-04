@@ -1,7 +1,7 @@
-import { sc03Init, sc03Packet, sc03Row } from './sc03-protocol';
-import { sendSc03Packets, type Sc03Speed } from './sc03-transport';
-import { saveSc03PrintIntent, takeSc03PrintIntent } from './sc03-print-intent';
-export type { Sc03Speed } from './sc03-transport';
+import { sc03Init, sc03Packet, sc03Row } from './sc03-protocol.ts';
+import { sendSc03Packets, type Sc03Speed } from './sc03-transport.ts';
+import { saveSc03PrintIntent, takeSc03PrintIntent } from './sc03-print-intent.ts';
+export type { Sc03Speed } from './sc03-transport.ts';
 
 /** String receipts remain supported. Objects add display styling without changing the printer protocol. */
 export type Sc03ReceiptLine = string | {

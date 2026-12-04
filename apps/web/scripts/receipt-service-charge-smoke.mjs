@@ -3,7 +3,11 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import { inflateSync } from 'node:zlib';
-import { buildA4InvoicePdf } from '../src/lib/invoice-pdf.ts';
+import { buildA4InvoicePdf, invoicePdfRequiresSystemPrint } from '../src/lib/invoice-pdf.ts';
+assert.equal(invoicePdfRequiresSystemPrint({business:{name:'दुकान'},items:[]}),true);
+assert.equal(invoicePdfRequiresSystemPrint({items:[{product_name_snapshot:'चावल'}]}),true);
+assert.equal(invoicePdfRequiresSystemPrint({business:{name:'Shop'},items:[]}),false);
+assert.throws(()=>buildA4InvoicePdf({business:{name:'दुकान'},items:[]}),/Save as PDF/,'Never export garbled customer/product names with unsupported PDF fonts');
 import * as i18n from '../src/lib/pos-i18n.ts';
 
 // Execute the actual receipt builder without mounting the browser-only invoice screen.

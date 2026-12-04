@@ -14,7 +14,7 @@ export class HealthController {
       service: 'brandspire-pos-api',
       status: 'ok',
       version: config.appVersion,
-      capabilities: { editableItemPrices: true, editableProductPrices: true },
+      capabilities: { editableItemPrices: true, editableProductPrices: true, concurrentInvoiceValidation: true },
       environment: config.appEnv,
       timestamp: new Date().toISOString()
     };
@@ -46,7 +46,7 @@ export class HealthController {
       success: true,
       service: 'brandspire-pos-api',
       version: config.appVersion,
-      capabilities: { editableItemPrices: true, editableProductPrices: true },
+      capabilities: { editableItemPrices: true, editableProductPrices: true, concurrentInvoiceValidation: true },
       releaseSha: config.releaseSha ?? null,
       environment: config.appEnv,
       maintenance: config.maintenance,

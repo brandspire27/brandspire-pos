@@ -6,8 +6,9 @@
     "build": "nest build",
     "db:migrate": "node scripts/db-migrate.mjs",
     "start": "node dist/main.js",
-    "lint": "echo \"api lint pending\"",
-    "test": "jest --passWithNoTests && node scripts/db-migrate-smoke.mjs && node scripts/installation-payments-smoke.mjs && node scripts/service-charge-smoke.mjs"
+    "lint": "npm run typecheck",
+    "test": "node scripts/release-smoke.mjs",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "latest",

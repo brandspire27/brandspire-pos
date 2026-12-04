@@ -341,12 +341,13 @@ export class PosService {
     let customerId = value.customerId ?? null;
     let customerToCreate: { id: string; name: string; phone: string } | null = null;
     let resolvedCustomerState: string | null | undefined;
+    let resolvedCustomer: DbRecord | null = null;
     if (value.customerDetails) {
       const phone = value.customerDetails.phone.replace(/[\s().-]/g, '');
       if (!/^\+?\d{7,15}$/.test(phone)) throw new BadRequestException('Check the mobile number: use 7–15 digits');
       const comparablePhone = phone.replace(/\+/g, '');
       const matches = await this.database.execute(
-        `SELECT id, name, state FROM customers
+        `SELECT id, name, phone, email, address, state, gstin FROM customers
          WHERE organization_id = ? AND active = 1 AND deleted_at IS NULL AND phone IS NOT NULL
            AND replace(replace(replace(replace(replace(replace(phone, '+', ''), ' ', ''), '-', ''), '(', ''), ')', ''), '.', '') = ?`,
         [organizationId, comparablePhone]
@@ -361,17 +362,19 @@ export class PosService {
         }
         customerId = existingCustomer.id;
         resolvedCustomerState = existingCustomer.state;
+        resolvedCustomer = matches.rows[0] as unknown as DbRecord;
       } else {
         customerToCreate = { id: randomUUID(), name: value.customerDetails.name, phone };
         customerId = customerToCreate.id;
       }
     } else if (customerId) {
       const customer = await this.database.execute(
-        `SELECT id, state FROM customers WHERE id = ? AND organization_id = ? AND active = 1 AND deleted_at IS NULL LIMIT 1`,
+        `SELECT id, name, phone, email, address, state, gstin FROM customers WHERE id = ? AND organization_id = ? AND active = 1 AND deleted_at IS NULL LIMIT 1`,
         [customerId, organizationId]
       );
       if (!customer.rows.length) throw new BadRequestException('The selected customer is not available in this business');
       resolvedCustomerState = (customer.rows[0] as unknown as { state: string | null }).state;
+      resolvedCustomer = customer.rows[0] as unknown as DbRecord;
     }
     const settings = await this.settings(organizationId);
     if (role === 'STAFF' && value.discountValue > 0 &&
@@ -442,6 +445,60 @@ export class PosService {
     const invoiceNumber = `${String(settings.invoice_prefix ?? 'BSP')}-${year}-${String(Number((numberResult.rows[0] as { invoice_number?: number } | undefined)?.invoice_number ?? 1)).padStart(5, '0')}`;
     try {
       await this.database.transaction(async (tx) => {
+      // Validate the calculated draft after acquiring the write lock. Another device
+      // may have edited its inputs while the earlier reads were in progress.
+      const productIds = [...productsById.keys()];
+      const currentProducts = await tx.execute({
+        sql: `SELECT id, name, sku, hsn_sac, unit, selling_price, tax_rate, tax_inclusive
+              FROM products WHERE organization_id = ? AND active = 1 AND deleted_at IS NULL
+                AND id IN (${productIds.map(() => '?').join(',')})`,
+        args: [organizationId, ...productIds]
+      });
+      const currentProductsById = new Map(currentProducts.rows.map(row => [String(row.id), row as unknown as DbRecord]));
+      for (const [id, previous] of productsById) {
+        const current = currentProductsById.get(id);
+        if (!current || ['name', 'sku', 'hsn_sac', 'unit', 'selling_price', 'tax_rate', 'tax_inclusive']
+            .some(field => String(current[field] ?? '') !== String(previous[field] ?? ''))) {
+          throw new ConflictException(`Product details changed for ${String(previous.name)}. Refresh the products and review this bill before saving again.`);
+        }
+      }
+      const currentPolicy = await tx.execute({
+        sql: `SELECT o.state, s.invoice_prefix, s.negative_stock_enabled, s.allow_staff_discount, s.staff_discount_limit
+              FROM organizations o LEFT JOIN organization_settings s ON s.organization_id = o.id WHERE o.id = ?`,
+        args: [organizationId]
+      });
+      const policy = currentPolicy.rows[0];
+      if (!policy || String(policy.state ?? '').toLowerCase() !== orgState ||
+          String(policy.invoice_prefix ?? 'BSP') !== String(settings.invoice_prefix ?? 'BSP') ||
+          Number(policy.negative_stock_enabled ?? 0) !== Number(settings.negative_stock_enabled) ||
+          (role === 'STAFF' && (Number(policy.allow_staff_discount ?? 0) !== Number(settings.allow_staff_discount) ||
+            Number(policy.staff_discount_limit ?? 0) !== Number(settings.staff_discount_limit)))) {
+        throw new ConflictException('Billing settings changed on another device. Refresh and review this bill before saving again.');
+      }
+      if (value.customerDetails) {
+        const currentMatches = await tx.execute({
+          sql: `SELECT id FROM customers
+                WHERE organization_id = ? AND active = 1 AND deleted_at IS NULL AND phone IS NOT NULL
+                  AND replace(replace(replace(replace(replace(replace(phone, '+', ''), ' ', ''), '-', ''), '(', ''), ')', ''), '.', '') = ?`,
+          args: [organizationId, value.customerDetails.phone.replace(/[\s().+\-]/g, '')]
+        });
+        if ((customerToCreate && currentMatches.rows.length > 0) ||
+            (!customerToCreate && (currentMatches.rows.length !== 1 || currentMatches.rows[0].id !== customerId))) {
+          throw new ConflictException('Customer details changed on another device. Select the saved customer or review the mobile number and try again.');
+        }
+      }
+      if (resolvedCustomer && customerId) {
+        const currentCustomer = await tx.execute({
+          sql: `SELECT id, name, phone, email, address, state, gstin FROM customers
+                WHERE id = ? AND organization_id = ? AND active = 1 AND deleted_at IS NULL LIMIT 1`,
+          args: [customerId, organizationId]
+        });
+        const current = currentCustomer.rows[0] as unknown as DbRecord | undefined;
+        if (!current || ['name', 'phone', 'email', 'address', 'state', 'gstin']
+            .some(field => String(current[field] ?? '') !== String(resolvedCustomer![field] ?? ''))) {
+          throw new ConflictException('Customer details changed on another device. Refresh and select the customer again before saving this bill.');
+        }
+      }
       if (customerToCreate) {
         await tx.execute({
           sql: `INSERT INTO customers(id, organization_id, name, phone, created_by) VALUES (?, ?, ?, ?, ?)`,

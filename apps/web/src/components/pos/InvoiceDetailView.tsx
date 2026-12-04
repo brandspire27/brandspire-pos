@@ -1,13 +1,15 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { printSc03Receipt, consumeSc03Print, getSc03Speed, setSc03Speed, prepareSc03Printer, type Sc03Speed, type Sc03ReceiptLine } from '@/lib/sc03-printer';
+import { readPrinterPreferences, savePrinterPreferences, printPageSize } from "@/lib/printer-preferences";
+import { supportsSc03Printing, printSc03Receipt, consumeSc03Print, getSc03Speed, setSc03Speed, prepareSc03Printer, type Sc03Speed, type Sc03ReceiptLine } from '@/lib/sc03-printer';
 import { useRouter } from 'next/navigation';
+import { flushSync } from 'react-dom';
 import OwnerShell from '@/components/pos/OwnerShell';
 import StaffShell from '@/components/pos/StaffShell';
 import WorkspaceLoader from '@/components/pos/WorkspaceLoader';
 import { formatDateTime, formatINR, getCurrentOrganization, type CurrentOrganization } from '@/lib/pos';
-import { downloadA4InvoicePdf, shareA4InvoicePdf } from '@/lib/invoice-pdf';
+import { invoicePdfRequiresSystemPrint, downloadA4InvoicePdf, shareA4InvoicePdf } from '@/lib/invoice-pdf';
 import { localizedStatus, posText, type PosLanguage } from '@/lib/pos-i18n';
 import { uiText } from '@/lib/pos-language';
 import { cancelInvoice as cancelInvoiceRequest, getInvoiceDetail } from '@/lib/pos-api';
@@ -76,7 +78,9 @@ export default function InvoiceDetailView({ invoiceId, portal }:Props){
   const [miniPrinting,setMiniPrinting]=useState(false);
   const [miniStatus,setMiniStatus]=useState('');
   const [miniSpeed,setMiniSpeed]=useState<Sc03Speed>('balanced');
-  useEffect(()=>setMiniSpeed(getSc03Speed()),[]);
+  const [bluetoothPrinting,setBluetoothPrinting]=useState(false);
+  useEffect(()=>{setMiniSpeed(getSc03Speed());setBluetoothPrinting(supportsSc03Printing());},[]);
+  function chooseFormat(value:PrintFormat){setFormat(value);savePrinterPreferences({format:value});}
   useEffect(()=>{
     const afterPrint=()=>{
       if(!returnAfterPrint.current)return;
@@ -118,7 +122,7 @@ export default function InvoiceDetailView({ invoiceId, portal }:Props){
       setPayments(invoicePayments as unknown as Payment[]);
       setBusiness(businessRow as unknown as Business);
       const preferred=settingsRow.default_print_format as PrintFormat|undefined;
-      if(preferred)setFormat(preferred);
+      setFormat(readPrinterPreferences(preferred).format);
       setPrintSettings({
         receiptHeader:String(settingsRow.receipt_header??''),
         receiptFooter:String(settingsRow.receipt_footer??'Thank you for your business'),
@@ -180,14 +184,25 @@ export default function InvoiceDetailView({ invoiceId, portal }:Props){
   const Shell=portal==='owner'?OwnerShell:StaffShell;
   const t=posText(org.preferredLanguage);
   const customer=safeInvoice.customers;
-  const pageSize=format==='A4'?'A4':format==='THERMAL_80MM'?'80mm auto':'58mm auto';
+  const pageSize=printPageSize(format);
   const margin=format==='A4'?'12mm':'3mm';
   const receiptClass=format==='A4'?'receipt-a4':format==='THERMAL_80MM'?'receipt-80':'receipt-58';
   const printLabel=format==='A4'?t.a4Invoice:format==='THERMAL_80MM'?t.thermalReceipt80:t.thermalReceipt58;
   const pdfInput={invoice:safeInvoice,items,business:safeBusiness,customer,footer:printSettings.invoiceFooter||printSettings.receiptFooter};
   const canCancel=portal==='owner'&&safeInvoice.status!=='CANCELLED'&&safeInvoice.status!=='REFUNDED'&&Number(safeInvoice.amount_paid)===0;
 
+  function downloadPdf(){
+    if(invoicePdfRequiresSystemPrint(pdfInput)){
+      flushSync(()=>{setFormat('A4');setShareStatus(u('Choose Save as PDF in the print dialog to preserve all names and characters.','सभी नाम और अक्षर सही रखने के लिए प्रिंट विंडो में Save as PDF चुनें।','Saare naam aur akshar sahi rakhne ke liye print window mein Save as PDF chunein.'));});
+      // Stay on the invoice after this dialog, including if it is cancelled.
+      window.print();return;
+    }
+    downloadA4InvoicePdf(pdfInput);
+  }
+
   async function sharePdf(){
+    if(invoicePdfRequiresSystemPrint(pdfInput)){downloadPdf();return;}
+
     setShareStatus('');
     try{
       const shared=await shareA4InvoicePdf(pdfInput);
@@ -236,7 +251,7 @@ export default function InvoiceDetailView({ invoiceId, portal }:Props){
           <div><span className="page-kicker">{t.invoiceKicker}</span><h1>{safeInvoice.invoice_number}</h1><p>{formatDateTime(safeInvoice.created_at)} · {customer?.name||t.walkInCustomer}</p></div>
           <div className="invoice-top-actions">
             <button className="btn" onClick={()=>router.back()}>← {t.back}</button>
-            <button className="btn" onClick={()=>downloadA4InvoicePdf(pdfInput)}>{t.downloadPdf}</button>
+            <button className="btn" onClick={downloadPdf}>{t.downloadPdf}</button>
             <button className="btn" onClick={sharePdf}>{t.sharePdf}</button>
             <button className="btn whatsapp-button" onClick={shareWhatsApp}>WhatsApp</button>
           {portal==='owner'&&Number(safeInvoice.amount_due)>0&&safeInvoice.status!=='CANCELLED'&&<button className="btn" onClick={()=>router.push('/owner/dues')}>{t.collectPayment}</button>}
@@ -273,14 +288,17 @@ export default function InvoiceDetailView({ invoiceId, portal }:Props){
 
           <aside className="card print-panel no-print">
             <span className="page-kicker">{t.printFormat}</span><h3>{t.printTitle}</h3><p>{u('Choose a paper size for system printing, or use the SC03 Bluetooth button below for your mini printer.','सिस्टम प्रिंट के लिए कागज़ का आकार चुनें। मिनी प्रिंटर के लिए नीचे SC03 Bluetooth बटन दबाएँ।','System print ke liye paper size chuno. Mini printer ke liye neeche SC03 Bluetooth button dabao.')}</p>
-            <div className="print-format-list"><button className={`print-format-button ${format==='THERMAL_58MM'?'active':''}`} onClick={()=>setFormat('THERMAL_58MM')}><strong>{t.thermal2}</strong><small>{t.thermalReceipt58}</small></button><button className={`print-format-button ${format==='THERMAL_80MM'?'active':''}`} onClick={()=>setFormat('THERMAL_80MM')}><strong>{t.thermal3}</strong><small>{t.thermalReceipt80}</small></button><button className={`print-format-button ${format==='A4'?'active':''}`} onClick={()=>setFormat('A4')}><strong>{t.a4Invoice}</strong><small>{t.fullPageGstInvoice}</small></button></div>
+            <div className="print-format-list"><button className={`print-format-button ${format==='THERMAL_58MM'?'active':''}`} onClick={()=>chooseFormat('THERMAL_58MM')}><strong>{t.thermal2}</strong><small>{t.thermalReceipt58}</small></button><button className={`print-format-button ${format==='THERMAL_80MM'?'active':''}`} onClick={()=>chooseFormat('THERMAL_80MM')}><strong>{t.thermal3}</strong><small>{t.thermalReceipt80}</small></button><button className={`print-format-button ${format==='A4'?'active':''}`} onClick={()=>chooseFormat('A4')}><strong>{t.a4Invoice}</strong><small>{t.fullPageGstInvoice}</small></button></div>
             <button className="btn btn-primary print-now" onClick={printSystem}>{t.print} {printLabel}</button>
-            <label htmlFor="sc03-speed">{u("SC03 print speed","SC03 प्रिंट की गति","SC03 print speed")}</label>
+            {bluetoothPrinting&&<><label htmlFor="sc03-speed">{u("SC03 print speed","SC03 प्रिंट की गति","SC03 print speed")}</label>
             <select id="sc03-speed" className="select" value={miniSpeed} disabled={miniPrinting} onChange={event=>{
               const speed=event.target.value as Sc03Speed;setMiniSpeed(speed);setSc03Speed(speed);
             }}><option value="balanced">{u("Faster","तेज़","Tez")}</option><option value="compatible">{u("Compatible (slower)","अनुकूल (धीमा)","Compatible (dheere)")}</option></select>
             <p className="muted">{u("If lines are missing, select Compatible and check the paper before reprinting.","लाइनें छूट रही हों तो अनुकूल मोड चुनें और दोबारा प्रिंट से पहले कागज़ जाँचें।","Lines missing hon to Compatible chuno aur dobara print se pehle paper check karo.")}</p>
             <button className="btn print-now" onClick={printMini} disabled={miniPrinting}>{miniPrinting?u('Printing…','प्रिंट हो रहा है…','Print ho raha hai…'):u('SC03 Mini Printer · Bluetooth','SC03 मिनी प्रिंटर · Bluetooth','SC03 Mini Printer · Bluetooth')}</button>
+            </>}
+            <p className="muted">{u('Select the same paper size in the print dialog. Use 100% scale and turn off browser headers/footers. Set copies in the print dialog.','प्रिंट विंडो में यही कागज़ चुनें। स्केल 100% रखें, ब्राउज़र हेडर/फुटर बंद करें और कॉपियाँ वहीं चुनें।','Print window mein yahi paper chunein. Scale 100% rakhein, browser header/footer band karein aur copies wahin chunein.')}</p>
+            <a className="btn" href={`/printer-test?lang=${org.preferredLanguage}&portal=${portal}`}>{u('Printer setup & test','प्रिंटर सेटअप और जाँच','Printer setup aur test')}</a>
             {miniStatus&&<p role="status">{miniStatus}</p>}
             <div className="sharing-note"><strong>{t.pdfSharing}</strong><span>{t.shareNote}</span></div>
           </aside>

@@ -9,10 +9,11 @@ const {CashfreeWebhookController}=require('../dist/payments/payments.controller.
 const {CashfreeService}=require('../dist/payments/cashfree.service.js');
 const {CashfreeOrdersService}=require('../dist/payments/cashfree-orders.service.js');
 process.env.CASHFREE_CLIENT_SECRET='isolated-test-secret';
-let calls=0,fail=false;
+const {InstallationPaymentsService}=require('../dist/payments/installation-payments.service.js');
+let calls=0,installationCalls=0,fail=false;
 class TestModule{}
-Module({controllers:[CashfreeWebhookController],providers:[{provide:CashfreeService,useValue:new CashfreeService({})},{provide:CashfreeOrdersService,useValue:{webhook:async raw=>{calls++;assert.ok(Buffer.isBuffer(raw));if(fail)throw Error('retry');return {ignored:true};}}}]})(TestModule);
-const app=await NestFactory.create(TestModule,{rawBody:true,logger:false});
+Module({controllers:[CashfreeWebhookController],providers:[{provide:CashfreeService,useValue:new CashfreeService({})},{provide:CashfreeOrdersService,useValue:{webhook:async raw=>{calls++;assert.ok(Buffer.isBuffer(raw));if(fail)throw Error('retry');return {ignored:true};}}},{provide:InstallationPaymentsService,useValue:{webhook:async raw=>{installationCalls++;assert.ok(Buffer.isBuffer(raw));return {ignored:true};}}}]})(TestModule);
+const app=await NestFactory.create(TestModule,{rawBody:true,logger:false,abortOnError:false});
 app.setGlobalPrefix('api');app.useBodyParser('json',{limit:'4mb'});
 await app.listen(0,'127.0.0.1');
 try{
@@ -26,6 +27,7 @@ try{
  assert.equal((await send(body,'invalid')).status,400);
  assert.equal((await send(body+' ')).status,400);
  assert.equal(calls,2,'Invalid signatures must not reach processing');
+ assert.equal(installationCalls,2,'Verified unhandled events reach installation routing; invalid signatures do not');
  fail=true;assert.equal((await send()).status,500,'Processing failures must remain retryable');
  console.log('Webhook HTTP passed: signed raw JSON returns 200, duplicate delivery returns 200, invalid/tampered signatures rejected, processing failures retryable.');
 }finally{await app.close();}

@@ -53,6 +53,14 @@ function invoiceDate(value: string) {
   });
 }
 
+// Built-in PDF fonts cannot shape Indian scripts. Route these invoices to
+// the browser's Unicode-capable print/PDF path instead of corrupting names.
+export function invoicePdfRequiresSystemPrint(input: unknown): boolean {
+  if (typeof input === 'string') return /[^\x00-\x7f]/.test(input);
+  if (Array.isArray(input)) return input.some(invoicePdfRequiresSystemPrint);
+  return !!input && typeof input === 'object' && Object.values(input).some(invoicePdfRequiresSystemPrint);
+}
+
 export function buildA4InvoicePdf(input: {
   invoice: PdfInvoice;
   items: PdfItem[];
@@ -60,6 +68,7 @@ export function buildA4InvoicePdf(input: {
   customer: PdfParty | null;
   footer?: string;
 }) {
+  if(invoicePdfRequiresSystemPrint(input))throw new Error('Use Print / Save as PDF to preserve the characters in this invoice.');
   const { invoice, items, business, customer, footer } = input;
   const doc = new jsPDF({ unit: 'mm', format: 'a4', compress: true });
   const left = 15;

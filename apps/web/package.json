@@ -6,10 +6,11 @@
     "build": "next build",
     "build:firebase": "node scripts/build-firebase.mjs",
     "start": "next start",
-    "lint": "next lint",
-    "test": "echo \"web tests pending\"",
+    "lint": "npm run typecheck",
+    "test": "node scripts/release-smoke.mjs",
     "test:voice": "node --experimental-strip-types scripts/voice-bill-review-smoke.mjs",
-    "test:offline": "node --experimental-strip-types scripts/offline-bill-smoke.mjs && node --experimental-strip-types scripts/offline-workspace-smoke.mjs && node scripts/offline-shell-smoke.mjs"
+    "test:offline": "node --experimental-strip-types scripts/offline-bill-smoke.mjs && node --experimental-strip-types scripts/offline-workspace-smoke.mjs && node scripts/offline-shell-smoke.mjs",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@hookform/resolvers": "latest",
