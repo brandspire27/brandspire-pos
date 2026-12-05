@@ -32,9 +32,10 @@ export class AuthService {
          WHEN EXISTS (SELECT 1 FROM organization_members WHERE user_id = ? AND active = 1 AND role = 'OWNER') THEN '/owner'
          WHEN EXISTS (SELECT 1 FROM organization_members WHERE user_id = ? AND active = 1 AND role = 'STAFF') THEN '/staff'
          WHEN EXISTS (SELECT 1 FROM owner_applications WHERE auth_user_id = ?) THEN '/auth/status'
+         WHEN EXISTS (SELECT 1 FROM sales_partners WHERE user_id = ?) THEN '/sales'
          ELSE '/'
        END AS route`,
-      [uid, uid, uid, uid]
+      [uid, uid, uid, uid, uid]
     );
     return { route: String(result.rows[0]?.route ?? '/') };
   }
@@ -54,8 +55,9 @@ export class AuthService {
       if (disabled.rows.length) throw new UnauthorizedException('Account is disabled');
       const assignedAccount = await tx.execute({
         sql: `SELECT 1 FROM organization_members WHERE user_id = ?
-              UNION ALL SELECT 1 FROM platform_admins WHERE user_id = ? LIMIT 1`,
-        args: [userId, userId]
+              UNION ALL SELECT 1 FROM platform_admins WHERE user_id = ?
+              UNION ALL SELECT 1 FROM sales_partners WHERE user_id = ? LIMIT 1`,
+        args: [userId, userId, userId]
       });
       if (assignedAccount.rows.length) {
         throw new ConflictException('Use a separate owner account to apply for a new shop. This sign-in is already linked to a workspace.');

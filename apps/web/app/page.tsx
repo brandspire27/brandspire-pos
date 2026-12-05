@@ -10,6 +10,7 @@ export default function HomePage() {
           <div className="brand-copy"><strong>Brandspire POS</strong><small>A Brandspire Product</small></div>
         </div>
         <div className="nav-actions">
+          <Link className="btn" href="/sales">Sales Partners</Link>
           <Link className="btn" href="/download">Install app</Link>
           <Link className="btn" href="/auth/login">Login</Link>
           <Link className="btn btn-primary" href="/auth/signup">Get Started</Link>

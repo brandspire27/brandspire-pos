@@ -11,6 +11,7 @@ const ALLOWED_TYPES = new Map([
   ['application/pdf', 'pdf']
 ]);
 const MAX_SIGNED_URL_SECONDS = 300;
+export const SALES_VIDEO_MAX_BYTES = 25 * 1024 * 1024;
 
 function matchesFileSignature(contentType: string, body: Buffer) {
   switch (contentType) {
@@ -91,6 +92,32 @@ export class R2Service {
   async deleteBusinessFile(businessId: string, key: string) {
     this.assertBusinessKey(businessId, key);
     await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }));
+  }
+
+  async uploadSalesTrainingVideo(id: string, body: Buffer) {
+    if (!/^[0-9a-f-]{36}$/i.test(id)) throw new BadRequestException('Invalid training ID');
+    if (!Buffer.isBuffer(body) || body.length < 24 || body.toString('ascii', 4, 8) !== 'ftyp') {
+      throw new UnsupportedMediaTypeException('Upload a valid MP4 file');
+    }
+    if (body.length > SALES_VIDEO_MAX_BYTES) throw new PayloadTooLargeException('Training videos must be 25 MB or smaller');
+    const key = `sales-training/${id}.mp4`;
+    await this.client.send(new PutObjectCommand({ Bucket: this.bucket, Key: key, Body: body,
+      ContentLength: body.length, ContentType: 'video/mp4', CacheControl: 'private, no-store' }));
+    return key;
+  }
+
+  async createSalesTrainingUrl(key: string) {
+    this.assertSalesTrainingKey(key);
+    return getSignedUrl(this.client, new GetObjectCommand({ Bucket: this.bucket, Key: key }), { expiresIn: 2400 });
+  }
+
+  async removeSalesTrainingObject(key: string) {
+    this.assertSalesTrainingKey(key);
+    await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }));
+  }
+
+  private assertSalesTrainingKey(key: string) {
+    if (!/^sales-training\/[0-9a-f-]{36}\.mp4$/i.test(key)) throw new BadRequestException('Invalid training video key');
   }
 
   private assertBusinessKey(businessId: string, key: string) {

@@ -212,6 +212,7 @@ export default function AdminPage() {
           <Link className="active" href="/admin">Overview</Link>
           <Link href="/admin/organizations">Organizations</Link>
           <a href="#applications">Owner Applications</a>
+          <Link href="/admin/sales">Sales Partners</Link>
           <Link href="/admin/billing">Cashfree Billing</Link>
           <Link href="/admin/audit">Audit Trail</Link>
         </nav>

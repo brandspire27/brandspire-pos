@@ -6,6 +6,7 @@ const windowMs = 60_000;
 const maxTrackedClients = 20_000;
 
 function requestLimit(path: string, method: string): { group: string; max: number } {
+  if (method === 'POST' && path === '/api/admin/sales/training') return { group: 'sales-training-upload', max: 6 };
   if (path === '/api/pos/assist/draft' || path === '/api/owner/assist/insights') return { group: 'assist', max: 12 };
   if (path === '/api/payments/cashfree/webhook') return { group: 'cashfree-webhook', max: 240 };
   if (path === '/api/owner/subscription/checkout' || path === '/api/auth/installation/checkout') return { group: 'checkout', max: 24 };

@@ -47,7 +47,12 @@ try {
   const tables = await client.execute(
     "SELECT count(*) AS count FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
   );
-  assert.equal(Number(tables.rows[0].count), 34);
+  assert.ok(Number(tables.rows[0].count) >= 34, 'Base migration tables must remain present');
+  const salesTables = await client.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB 'sales_*' ORDER BY name");
+  assert.deepEqual(salesTables.rows.map(row => row.name), [
+    'sales_installations', 'sales_partners', 'sales_payout_destinations', 'sales_payouts',
+    'sales_training', 'sales_training_completion', 'sales_training_playback'
+  ]);
   const installationColumns = await client.execute('PRAGMA table_info(owner_applications)');
   for (const name of ['installation_package_code', 'installation_amount', 'installation_payment_method']) {
     assert.ok(installationColumns.rows.some(row => row.name === name), `Missing owner application column ${name}`);

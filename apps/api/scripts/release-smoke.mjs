@@ -58,6 +58,8 @@ const suites = [
   "cashfree-orders",
   "cashfree-webhook-http",
   "installation-payments",
+  "sales-core",
+  "sales-operations",
   "backup-restore"
 ];
 

@@ -54,7 +54,9 @@ const suites = [
   "offline-shell",
   "sc03-protocol",
   "sc03-checkout",
-  "receipt-service-charge"
+  "receipt-service-charge",
+  "sales-export",
+  "sales-training-watch"
 ];
 const upgrades = ['1', '2'];
 for (const version of upgrades) {

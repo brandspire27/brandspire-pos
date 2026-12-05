@@ -8,8 +8,9 @@ import { DatabaseModule } from './database/database.module';
 import { StorageModule } from './storage/storage.module';
 import { AuthModule } from './auth/auth.module';
 import { PosModule } from './pos/pos.module';
+import { SalesModule } from './sales/sales.module';
 
 @Module({
-  imports: [FirebaseModule, DatabaseModule, StorageModule, AuthModule, PosModule, AdminModule, OwnerModule, PaymentsModule, HealthModule]
+  imports: [FirebaseModule, DatabaseModule, StorageModule, AuthModule, PosModule, AdminModule, OwnerModule, PaymentsModule, SalesModule, HealthModule]
 })
 export class AppModule {}
