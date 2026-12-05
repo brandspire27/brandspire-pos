@@ -61,6 +61,7 @@ const suites = [
   "sales-core",
   "sales-operations",
   "admin-access-alerts",
+  "owner-referral",
   "backup-restore"
 ];
 

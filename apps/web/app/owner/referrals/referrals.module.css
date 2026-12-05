@@ -1,0 +1,40 @@
+.shareFields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 12px;
+}
+
+.totals {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr));
+  gap: 12px;
+  margin: 0 0 18px;
+}
+
+.totals div {
+  border-radius: 12px;
+  background: #f3f6fc;
+  padding: 12px;
+}
+
+.totals dt {
+  color: #44516a;
+  font-size: 0.875rem;
+}
+
+.totals dd {
+  margin: 3px 0 0;
+  font-size: 1.375rem;
+  font-weight: 700;
+}
+
+.history {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+@media (max-width: 520px) {
+  .shareFields { grid-template-columns: minmax(0, 1fr); }
+}

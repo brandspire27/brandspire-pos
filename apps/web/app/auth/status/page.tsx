@@ -12,6 +12,7 @@ import {
   type InstallationApplication
 } from '@/lib/installation-api';
 import { ensureCashfreeCheckout } from '@/lib/subscription-api';
+import { ownerReferralSignupPath } from '@/lib/owner-referral-code';
 
 function statusError(reason: unknown, fallback: string) {
   const code = typeof reason === 'object' && reason !== null && 'code' in reason ? reason.code : '';
@@ -25,6 +26,7 @@ function statusError(reason: unknown, fallback: string) {
 function ApplicationStatusPageContent() {
   const searchParams = useSearchParams();
   const installationOrderId = searchParams.get('installation_order_id');
+  const signupPath = ownerReferralSignupPath(searchParams.get('ref'));
   const [application, setApplication] = useState<InstallationApplication | null>(null);
   const [loading, setLoading] = useState(true);
   const [notLoggedIn, setNotLoggedIn] = useState(false);
@@ -137,6 +139,7 @@ function ApplicationStatusPageContent() {
               <div className="installation-status">
                 <strong>{installationPackageName(application.installation_package_code)}</strong>
                 {application.installer_code && <span>Installer code {application.installer_code}</span>}
+                {application.owner_referral_code && <span>Owner referral code {application.owner_referral_code}</span>}
                 <span>Installation charge: ₹{Number(application.installation_amount ?? 0).toLocaleString('en-IN')}</span>
                 {application.installation_payment_method === 'CASH_ON_INSTALLATION' ? (
                   <span>{application.installation_payment_status === 'COLLECTED' ? 'Cash collected' : 'Cash on installation · due at installation'}</span>
@@ -154,14 +157,16 @@ function ApplicationStatusPageContent() {
                   {paymentWorking ? 'Opening Cashfree…' : 'Pay installation charge with Cashfree'}
                 </button>
               )}
-            <div style={{ marginTop: 22 }}><Link className="btn btn-secondary" href="/auth/login">Continue to Login</Link></div>
+            <div style={{ marginTop: 22 }}>{application.status === 'PENDING' && !application.installation_package_code
+              ? <Link className="btn btn-primary" href={ownerReferralSignupPath(application.owner_referral_code ?? searchParams.get('ref'))}>Finish Application</Link>
+              : <Link className="btn btn-secondary" href="/auth/login">Continue to Login</Link>}</div>
           </>
         ) : (
           <>
             {error && <div className="form-error" role="alert">{error}</div>}
             <h1 style={{ marginTop: 30 }}>{error ? 'Status temporarily unavailable' : 'No application found'}</h1>
             <p className="muted">{error ? 'Please refresh to check your application again.' : 'We could not find an Owner application for this account.'}</p>
-            <div style={{ marginTop: 22 }}>{error ? <button className="btn" onClick={() => window.location.reload()}>Try again</button> : <Link className="btn" href="/auth/signup">Create Application</Link>}</div>
+            <div style={{ marginTop: 22 }}>{error ? <button className="btn" onClick={() => window.location.reload()}>Try again</button> : <Link className="btn" href={signupPath}>Create Application</Link>}</div>
           </>
         )}
       </section>

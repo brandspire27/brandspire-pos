@@ -119,6 +119,7 @@ export default function AdminSalesPage() {
       <nav aria-label="Admin workspace">
         <Link href="/admin">Overview</Link>
         <Link href="/admin/organizations">Organizations</Link>
+        <Link href="/admin/owner-referrals">Owner Referrals</Link>
         <Link href="/admin/sales" className="active" aria-current="page">Sales Partners</Link>
         <Link href="/admin/billing">Cashfree Billing</Link>
         <Link href="/admin/audit">Audit Trail</Link>

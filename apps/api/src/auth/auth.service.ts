@@ -5,6 +5,7 @@ import type { FirebaseRequest } from '../common/firebase-auth.guard';
 import { TursoService } from '../database/turso.service';
 import { installationPackages } from '../payments/installation-packages';
 import { findApprovedPartnerCode, optionalPartnerCode } from '../sales/sales-partner-code';
+import { lookupOwnerReferralCode, optionalOwnerReferralCode } from '../owner-referrals/owner-referral-code';
 
 const applicationSchema = z.object({
   ownerName: z.string().trim().min(2).max(120),
@@ -18,6 +19,7 @@ const applicationSchema = z.object({
   installationPackageCode: z.enum(['SCH_58MM', 'STANDARD_58MM', 'STANDARD_80MM', 'AUTO_CUTTER_80MM']),
   installationPaymentMethod: z.enum(['CASHFREE', 'CASH_ON_INSTALLATION']),
   installerCode: optionalPartnerCode('Enter the installer code in the format shown.'),
+  ownerReferralCode: optionalOwnerReferralCode,
   termsVersion: z.string().trim().min(1).max(100),
   termsAccepted: z.literal(true)
 });
@@ -66,20 +68,26 @@ export class AuthService {
       }
       const existing = await tx.execute({
         sql: `SELECT a.id, a.status, a.installation_package_code, a.installation_payment_method,
-                     a.installation_partner_id, p.partner_code
+                     a.installation_partner_id, p.partner_code, c.code AS owner_referral_code
               FROM owner_applications a LEFT JOIN sales_partners p ON p.id = a.installation_partner_id
+              LEFT JOIN owner_referrals r ON r.application_id = a.id
+              LEFT JOIN owner_referral_codes c ON c.organization_id = r.referrer_organization_id
               WHERE a.auth_user_id = ? LIMIT 1`,
         args: [userId]
       });
       const current = existing.rows[0] as unknown as {
         id: string; status: string; installation_package_code: string | null; installation_payment_method: string | null;
-        installation_partner_id: string | null; partner_code: string | null;
+        installation_partner_id: string | null; partner_code: string | null; owner_referral_code: string | null;
       } | undefined;
       if (current) {
         if (current.status !== 'PENDING') throw new BadRequestException('This owner application has already been reviewed.');
         if (values.installerCode && current.partner_code !== values.installerCode &&
             (current.installation_partner_id || current.installation_package_code)) {
           throw new ConflictException('The installer code cannot be changed after the application is submitted.');
+        }
+        if (values.ownerReferralCode && current.owner_referral_code !== values.ownerReferralCode &&
+            (current.owner_referral_code || current.installation_package_code)) {
+          throw new ConflictException('The Owner referral code cannot be changed after the application is submitted.');
         }
         if (current.installation_package_code) {
           if (current.installation_package_code !== values.installationPackageCode ||
@@ -95,6 +103,9 @@ export class AuthService {
         if (!installer) throw new BadRequestException('That installer code is unavailable. Check it with your Sales Partner or leave it blank.');
         installerId = String(installer.id);
       }
+      const ownerReferrerId = values.ownerReferralCode && !current?.owner_referral_code
+        ? await lookupOwnerReferralCode(tx, values.ownerReferralCode, { userId, email, phone: values.phone })
+        : null;
       if (current) {
         const updated = await tx.execute({
           sql: `UPDATE owner_applications SET installation_package_code = ?, installation_amount = ?,
@@ -131,6 +142,12 @@ export class AuthService {
           args: [randomUUID(), userId, id, values.termsVersion, now]
         });
       }
+      if (ownerReferrerId) {
+        await tx.execute({
+          sql: `INSERT INTO owner_referrals(id, application_id, referrer_organization_id) VALUES (?, ?, ?)`,
+          args: [randomUUID(), id, ownerReferrerId]
+        });
+      }
       if (values.installationPaymentMethod === 'CASH_ON_INSTALLATION') {
         await tx.execute({
           sql: `INSERT INTO installation_checkout_sessions
@@ -146,12 +163,16 @@ export class AuthService {
   async ownerApplication(uid: string) {
     const result = await this.database.execute(
       `SELECT a.business_name, a.owner_name, a.status, a.admin_note, a.created_at,
-         a.installation_package_code, a.installation_amount, a.installation_payment_method, p.partner_code AS installer_code,
+         a.installation_package_code, a.installation_amount, a.installation_payment_method,
+         p.partner_code AS installer_code, c.code AS owner_referral_code,
          (SELECT s.status FROM installation_checkout_sessions s WHERE s.application_id = a.id ORDER BY s.created_at DESC LIMIT 1) AS installation_payment_status,
          (SELECT s.provider_order_id FROM installation_checkout_sessions s WHERE s.application_id = a.id ORDER BY s.created_at DESC LIMIT 1) AS installation_order_id,
          (SELECT s.paid_at FROM installation_checkout_sessions s WHERE s.application_id = a.id ORDER BY s.created_at DESC LIMIT 1) AS installation_paid_at,
          (SELECT s.collected_at FROM installation_checkout_sessions s WHERE s.application_id = a.id ORDER BY s.created_at DESC LIMIT 1) AS installation_collected_at
-       FROM owner_applications a LEFT JOIN sales_partners p ON p.id = a.installation_partner_id WHERE a.auth_user_id = ? LIMIT 1`,
+       FROM owner_applications a LEFT JOIN sales_partners p ON p.id = a.installation_partner_id
+       LEFT JOIN owner_referrals r ON r.application_id = a.id
+       LEFT JOIN owner_referral_codes c ON c.organization_id = r.referrer_organization_id
+       WHERE a.auth_user_id = ? LIMIT 1`,
       [uid]
     );
     return (result.rows[0] as Record<string, unknown> | undefined) ?? null;

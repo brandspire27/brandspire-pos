@@ -2,7 +2,7 @@
 
 import WorkspaceLogo from '@/components/pos/WorkspaceLogo';
 import Link from 'next/link';
-import { FormEvent, useState } from 'react';
+import { FormEvent, Suspense, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { createUserWithEmailAndPassword, signInWithEmailAndPassword, sendEmailVerification, updateProfile } from 'firebase/auth';
 import { ApiRequestError, authenticatedApiRequest, getFirebaseAuth } from '@/lib/firebase';
@@ -10,6 +10,8 @@ import { createInstallationCheckout, installationPackages, type InstallationPack
 import { ensureCashfreeCheckout } from '@/lib/subscription-api';
 import PasswordInput from '@/components/auth/PasswordInput';
 import SalesPartnerCodeField from '@/components/auth/SalesPartnerCodeField';
+import OwnerReferralCodeField, { OwnerReferralInput } from '@/components/auth/OwnerReferralCodeField';
+import { optionalOwnerReferralCode } from '@/lib/owner-referral-code';
 import { optionalSalesPartnerCode } from '@/lib/sales-partner-code';
 
 const TERMS_VERSION = 'BRANDSPIRE_POS_TERMS_2026_08_27_V1';
@@ -52,11 +54,19 @@ export default function SignupPage() {
       setLoading(false); return;
     }
     let installerCode: string | undefined;
+    let ownerReferralCode: string | undefined;
     try {
       installerCode = optionalSalesPartnerCode(form.get('installerCode'), 'installer');
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Check your installer code.');
       (event.currentTarget.elements.namedItem('installerCode') as HTMLInputElement).focus();
+      setLoading(false); return;
+    }
+    try {
+      ownerReferralCode = optionalOwnerReferralCode(form.get('ownerReferralCode'));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Check your Owner referral code.');
+      (event.currentTarget.elements.namedItem('ownerReferralCode') as HTMLInputElement).focus();
       setLoading(false); return;
     }
     try {
@@ -83,6 +93,7 @@ export default function SignupPage() {
           installationPackageCode: packageCode,
           installationPaymentMethod: paymentMethod,
           installerCode,
+          ownerReferralCode,
           termsVersion: TERMS_VERSION,
           termsAccepted: true
         })
@@ -155,6 +166,7 @@ export default function SignupPage() {
             <div className="field"><label htmlFor="state">State</label><input className="input" id="state" name="state" placeholder="Uttar Pradesh" required /></div>
             <div className="field full"><label htmlFor="address">Business address</label><textarea className="textarea" id="address" name="address" required /></div>
             <div className="field full"><label htmlFor="language">Preferred Brandspire POS language</label><select className="select" id="language" name="language" defaultValue="en"><option value="en">English</option><option value="hi">हिंदी</option><option value="hinglish">Hinglish</option></select></div>
+            <Suspense fallback={<OwnerReferralInput />}><OwnerReferralCodeField /></Suspense>
           </div>
           <section className="installation-options" aria-labelledby="installation-heading">
             <div>

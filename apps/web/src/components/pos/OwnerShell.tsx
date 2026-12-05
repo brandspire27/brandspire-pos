@@ -56,6 +56,7 @@ export default function OwnerShell({ businessName, language = 'en', children }: 
     ['/owner/reports', t.reports, 'reports'],
     ['/owner/staff', t.staff, 'staff'],
     ['/owner/subscription', p9.nav, 'wallet'],
+    ['/owner/referrals', uiText(language, 'Referrals', 'रेफ़रल', 'Referrals'), 'users'],
     ['/owner/settings', t.settings, 'settings']
   ];
   const mobileLinks: Array<[string,string,IconName]> = [

@@ -17,6 +17,7 @@ export type InstallationApplication = {
   created_at: string;
   installation_package_code: InstallationPackageCode | null;
   installer_code?: string | null;
+  owner_referral_code?: string | null;
   installation_amount: number | null;
   installation_payment_method: InstallationPaymentMethod | null;
   installation_payment_status: 'CREATED' | 'DUE' | 'PAID' | 'COLLECTED' | 'CLOSED' | null;

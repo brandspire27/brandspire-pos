@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
+import type { Transaction } from '@libsql/client';
 import { z } from 'zod';
 import { TursoService } from '../database/turso.service';
 import { InstallationPaymentsService } from '../payments/installation-payments.service';
@@ -37,13 +38,12 @@ export class AdminService {
     private readonly firebase: FirebaseAdminService
   ) {}
 
-  private async latestSubscription(organizationId: string): Promise<SubscriptionRow | null> {
-    const result = await this.database.execute(
-      `SELECT id, organization_id, plan_id, status, starts_at, ends_at, grace_ends_at, admin_message,
+  private async latestSubscription(organizationId: string, transaction?: Transaction): Promise<SubscriptionRow | null> {
+    const sql = `SELECT id, organization_id, plan_id, status, starts_at, ends_at, grace_ends_at, admin_message,
         provider, provider_status, billing_cycle, last_payment_at, next_charge_at, created_at
-       FROM subscriptions WHERE organization_id = ? ORDER BY created_at DESC LIMIT 1`,
-      [organizationId]
-    );
+       FROM subscriptions WHERE organization_id = ? ORDER BY created_at DESC LIMIT 1`;
+    const args = [organizationId];
+    const result = transaction ? await transaction.execute({ sql, args }) : await this.database.execute(sql, args);
     return (result.rows[0] as unknown as SubscriptionRow | undefined) ?? null;
   }
 
@@ -68,13 +68,14 @@ export class AdminService {
     action: string,
     entityType: string,
     entityId: string | null,
-    summary: Record<string, unknown>
+    summary: Record<string, unknown>,
+    transaction?: Transaction
   ) {
-    await this.database.execute(
-      `INSERT INTO audit_logs(id, organization_id, actor_user_id, actor_role, action, entity_type, entity_id, summary)
-       VALUES (?, ?, ?, 'ADMIN', ?, ?, ?, ?)`,
-      [randomUUID(), organizationId, adminUserId, action, entityType, entityId, JSON.stringify(summary)]
-    );
+    const sql = `INSERT INTO audit_logs(id, organization_id, actor_user_id, actor_role, action, entity_type, entity_id, summary)
+       VALUES (?, ?, ?, 'ADMIN', ?, ?, ?, ?)`;
+    const args = [randomUUID(), organizationId, adminUserId, action, entityType, entityId, JSON.stringify(summary)];
+    if (transaction) await transaction.execute({ sql, args });
+    else await this.database.execute(sql, args);
   }
 
   async dashboard() {
@@ -387,24 +388,24 @@ export class AdminService {
   async extendOrganization(organizationId: string, adminUserId: string, input: unknown) {
     const parsed = extendSchema.safeParse(input);
     if (!parsed.success) throw new BadRequestException(parsed.error.issues[0]?.message ?? 'Invalid extension');
-    const subscription = await this.latestSubscription(organizationId);
-    if (!subscription) throw new BadRequestException('No subscription exists for this organization');
-    const now = Date.now();
-    const currentEnd = subscription.ends_at ? new Date(subscription.ends_at).getTime() : now;
-    const newEndsAt = new Date(Math.max(now, Number.isFinite(currentEnd) ? currentEnd : now) + parsed.data.days * 86400000).toISOString();
-    const restoredStatus = subscription.plan_id ? 'ACTIVE' : 'TRIAL';
-    await this.database.transaction(async (tx) => {
+    return this.database.transaction(async (tx) => {
+      const subscription = await this.latestSubscription(organizationId, tx);
+      if (!subscription) throw new BadRequestException('No subscription exists for this organization');
+      const now = Date.now();
+      const currentEnd = subscription.ends_at ? new Date(subscription.ends_at).getTime() : now;
+      const newEndsAt = new Date(Math.max(now, Number.isFinite(currentEnd) ? currentEnd : now) + parsed.data.days * 86400000).toISOString();
+      const restoredStatus = subscription.plan_id ? 'ACTIVE' : 'TRIAL';
       await tx.execute({
         sql: `UPDATE subscriptions SET ends_at = ?, grace_ends_at = NULL, status = ?, admin_message = COALESCE(?, admin_message), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`,
         args: [newEndsAt, restoredStatus, parsed.data.message ?? null, subscription.id]
       });
       await tx.execute({ sql: `UPDATE organizations SET status = 'ACTIVE', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`, args: [organizationId] });
+      await this.writeAudit(organizationId, adminUserId, 'SUBSCRIPTION_ACCESS_EXTENDED', 'SUBSCRIPTION', subscription.id, {
+        added_days: parsed.data.days, previous_ends_at: subscription.ends_at, new_ends_at: newEndsAt,
+        status: restoredStatus, message: parsed.data.message ?? null
+      }, tx);
+      return { extended: true, endsAt: newEndsAt, subscriptionStatus: restoredStatus };
     });
-    await this.writeAudit(organizationId, adminUserId, 'SUBSCRIPTION_ACCESS_EXTENDED', 'SUBSCRIPTION', subscription.id, {
-      added_days: parsed.data.days, previous_ends_at: subscription.ends_at, new_ends_at: newEndsAt,
-      status: restoredStatus, message: parsed.data.message ?? null
-    });
-    return { extended: true, endsAt: newEndsAt, subscriptionStatus: restoredStatus };
   }
 
   async updateAdminMessage(organizationId: string, adminUserId: string, input: unknown) {

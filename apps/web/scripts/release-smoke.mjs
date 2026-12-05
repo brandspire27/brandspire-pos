@@ -58,7 +58,8 @@ const suites = [
   "sales-export",
   "sales-training-watch",
   "sales-partner-code",
-  "admin-access-alerts"
+  "admin-access-alerts",
+  "owner-referral-code"
 ];
 const upgrades = ['1', '2'];
 for (const version of upgrades) {
