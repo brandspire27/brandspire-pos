@@ -56,7 +56,9 @@ const suites = [
   "sc03-checkout",
   "receipt-service-charge",
   "sales-export",
-  "sales-training-watch"
+  "sales-training-watch",
+  "sales-partner-code",
+  "admin-access-alerts"
 ];
 const upgrades = ['1', '2'];
 for (const version of upgrades) {

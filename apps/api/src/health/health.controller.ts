@@ -1,6 +1,7 @@
 import { Controller, Get, ServiceUnavailableException } from '@nestjs/common';
 import { TursoService } from '../database/turso.service';
 import { getRuntimeConfig } from '../config/runtime-config';
+import { isSalesPayoutConfigured } from '../sales/sales-payout';
 
 @Controller('health')
 export class HealthController {
@@ -50,6 +51,7 @@ export class HealthController {
       releaseSha: config.releaseSha ?? null,
       environment: config.appEnv,
       maintenance: config.maintenance,
+      salesPartners: { payoutConfigured: isSalesPayoutConfigured() },
       android: {
         minVersionCode: config.android.minVersionCode,
         recommendedVersionCode: config.android.recommendedVersionCode,

@@ -60,6 +60,7 @@ const suites = [
   "installation-payments",
   "sales-core",
   "sales-operations",
+  "admin-access-alerts",
   "backup-restore"
 ];
 

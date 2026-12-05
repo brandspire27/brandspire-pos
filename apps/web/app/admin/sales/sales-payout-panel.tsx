@@ -8,7 +8,7 @@ import styles from './sales.module.css';
 export default function SalesPayoutPanel({ partner, installations, onRecorded, refresh }: {
   partner: Partner;
   installations: Installation[];
-  onRecorded: (installationIds: string[], paidAt: string) => void;
+  onRecorded: (installationIds: string[], paidAt: string, partnerId: string, referralPaise: number) => void;
   refresh: () => Promise<void>;
 }) {
   const [payout, setPayout] = useState<Payout | null>(null);
@@ -18,9 +18,18 @@ export default function SalesPayoutPanel({ partner, installations, onRecorded, r
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
   const busyRef = useRef(false);
-  const unpaid = installations.filter(row => row.partnerId === partner.id && !row.paidAt);
-  const selected = unpaid.filter(row => selection.includes(row.id));
-  const amount = selected.reduce((total, row) => total + row.commissionPaise, 0);
+  const unpaid = [
+    ...installations.filter(row => row.partnerId === partner.id && !row.paidAt).map(row => ({
+      id: row.id, key: `installation/${row.id}`, kind: 'installation', label: row.businessName,
+      date: row.installedAt, amountPaise: row.commissionPaise
+    })),
+    ...(payout?.referralRewards ?? []).filter(row => !row.paidAt).map(row => ({
+      id: row.id, key: `referral/${row.id}`, kind: 'referral', label: `Referral reward · ${row.referredPartnerName}`,
+      date: row.createdAt, amountPaise: row.amountPaise
+    }))
+  ];
+  const selected = unpaid.filter(row => selection.includes(row.key));
+  const amount = selected.reduce((total, row) => total + row.amountPaise, 0);
   const details = payout?.details;
 
   async function revealDestination() {
@@ -51,20 +60,22 @@ export default function SalesPayoutPanel({ partner, installations, onRecorded, r
     setBusy(true);
     setNotice(null);
     try {
-      const installationIds = selected.map(row => row.id);
-      const result = await salesAdmin<{ paidAt: string }>('/payouts', {
+      const installationIds = selected.filter(row => row.kind === 'installation').map(row => row.id);
+      const rewards = selected.filter(row => row.kind === 'referral');
+      const referralPaise = rewards.reduce((total, row) => total + row.amountPaise, 0);
+      const result = await salesAdmin<{ paidAt: string; amountPaise: number }>('/payouts', {
         method: 'POST',
         body: JSON.stringify({
-          partnerId: partner.id, installationIds,
+          partnerId: partner.id, installationIds, rewardIds: rewards.map(row => row.id),
           destinationVersion: payout.version, reference: transferReference
         })
       });
-      onRecorded(installationIds, result.paidAt);
+      onRecorded(installationIds, result.paidAt, partner.id, referralPaise);
       setSelection([]);
       setReference('');
       setConfirmed(false);
       setPayout(null);
-      setNotice({ kind: 'ok', message: `Recorded ${salesMoney(amount)} for ${partner.name}.` });
+      setNotice({ kind: 'ok', message: `Recorded ${salesMoney(result.amountPaise)} for ${partner.name}.` });
       await refresh();
     } catch (reason) {
       const message = salesError(reason, 'Could not record the payout.');
@@ -81,13 +92,13 @@ export default function SalesPayoutPanel({ partner, installations, onRecorded, r
     <div className="admin-panel-head"><h2 id="payout-heading">Payouts for {partner.name}</h2>
       <strong>{salesMoney(partner.balancePaise)} pending</strong>
     </div>
-    <p className="muted">Transfer the commission from your bank or UPI app, then record the transfer reference here.</p>
+    <p className="muted">Transfer the selected commissions and referral rewards from your bank or UPI app, then record the transfer reference here.</p>
     <SalesNotice notice={notice} />
     {!payout ? <button type="button" className="btn" disabled={busy} onClick={() => void revealDestination()}>{busy ? 'Loading…' : 'View payout details and history'}</button> :
       <div className={styles.reviewBox}>
         <div className={styles.rowBetween}>
           <h3>Payment destination</h3>
-          <button className="btn" type="button" disabled={busy} onClick={() => { setPayout(null); setConfirmed(false); }}>Hide details</button>
+          <button className="btn" type="button" disabled={busy} onClick={() => { setPayout(null); setSelection([]); setConfirmed(false); }}>Hide details</button>
         </div>
         {!payout.configured && <p role="status">Secure payout setup is pending.</p>}
         {payout.configured && !details && <p role="status">This partner has yet to provide a payout method.</p>}
@@ -106,18 +117,18 @@ export default function SalesPayoutPanel({ partner, installations, onRecorded, r
       </div>}
     <form className={styles.reviewBox} onSubmit={record}>
       <fieldset className={styles.checklist} disabled={busy}>
-        <legend>Unpaid installations</legend>
-        {!unpaid.length && <p className="muted">All credited installations are paid.</p>}
-        {unpaid.map(row => <label className={styles.choice} key={row.id}>
-          <input type="checkbox" checked={selection.includes(row.id)}
-            disabled={!selection.includes(row.id) && selected.length >= 100}
+        <legend>Unpaid commissions and referral rewards</legend>
+        {!unpaid.length && <p className="muted">{payout ? 'Nothing to pay for this partner.' : 'View payout details to see any unpaid referral rewards.'}</p>}
+        {unpaid.map(row => <label className={styles.choice} key={row.key}>
+          <input type="checkbox" checked={selection.includes(row.key)}
+            disabled={!selection.includes(row.key) && selected.length >= 100}
             onChange={event => {
               const checked = event.currentTarget.checked;
-              setSelection(current => checked ? [...current, row.id] : current.filter(id => id !== row.id));
+              setSelection(current => checked ? [...current, row.key] : current.filter(key => key !== row.key));
               setConfirmed(false);
             }} />
-          <span>{row.businessName}<small>{adminDate(row.installedAt)}</small></span>
-          <strong>{salesMoney(row.commissionPaise)}</strong>
+          <span>{row.label}<small>{adminDate(row.date)}</small></span>
+          <strong>{salesMoney(row.amountPaise)}</strong>
         </label>)}
       </fieldset>
       {selected.length > 0 && <>

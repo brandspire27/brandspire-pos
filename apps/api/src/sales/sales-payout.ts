@@ -35,7 +35,8 @@ function readDestination(row: Row | undefined): Destination | undefined {
 
 const recordPayout = z.object({
   partnerId: z.string().uuid(),
-  installationIds: z.array(z.string().uuid()).min(1).max(100),
+  installationIds: z.array(z.string().uuid()).max(100).default([]),
+  rewardIds: z.array(z.string().uuid()).max(100).default([]),
   destinationVersion: z.string().uuid(),
   reference: z.string().trim().min(5).max(80).regex(/^[A-Za-z0-9][A-Za-z0-9 /._-]*$/)
 }).strict();
@@ -45,6 +46,10 @@ function encryptionKey(): Buffer | undefined {
   if (!value || !/^[A-Za-z0-9+/]{43}=$/.test(value)) return undefined;
   const key = Buffer.from(value, 'base64');
   return key.length === 32 ? key : undefined;
+}
+
+export function isSalesPayoutConfigured() {
+  return Boolean(encryptionKey());
 }
 
 function requiredKey() {
@@ -111,7 +116,7 @@ export class SalesPayoutService {
   async own(request: FirebaseRequest) {
     const partner = await this.sales.assertApproved(request);
     const [destination, history] = await Promise.all([this.destination(partner.id), this.history(partner.id)]);
-    return { configured: !!encryptionKey(), method: destination?.method ?? null, masked: destination?.masked ?? null, updatedAt: destination?.updated_at ?? null, history };
+    return { configured: isSalesPayoutConfigured(), method: destination?.method ?? null, masked: destination?.masked ?? null, updatedAt: destination?.updated_at ?? null, history };
   }
 
   async save(request: FirebaseRequest, input: unknown) {
@@ -136,30 +141,43 @@ export class SalesPayoutService {
     if (!z.string().uuid().safeParse(partnerId).success) throw new BadRequestException('Invalid sales partner.');
     const partner = await this.database.execute('SELECT id FROM sales_partners WHERE id = ?', [partnerId]);
     if (!partner.rows.length) throw new NotFoundException('Sales partner unavailable.');
-    const [destination, history] = await Promise.all([this.destination(partnerId), this.history(partnerId)]);
-    const configured = !!encryptionKey();
+    const [destination, history, referralRewards] = await Promise.all([
+      this.destination(partnerId), this.history(partnerId), this.sales.listReferralRewards(partnerId)
+    ]);
+    const configured = isSalesPayoutConfigured();
     const details = configured && destination ? decrypt(destination, partnerId) : null;
     if (details) await this.database.execute(
       `INSERT INTO audit_logs(id, actor_user_id, actor_role, action, entity_type, entity_id)
        VALUES (?, ?, 'ADMIN', 'SALES_PAYOUT_DESTINATION_VIEWED', 'sales_partner', ?)`,
       [randomUUID(), adminId, partnerId]);
     return { configured, method: destination?.method ?? null, masked: destination?.masked ?? null,
-      updatedAt: destination?.updated_at ?? null, version: destination?.version ?? null, details, history };
+      updatedAt: destination?.updated_at ?? null, version: destination?.version ?? null, details, history, referralRewards };
   }
 
   async record(adminId: string, input: unknown) {
     const parsed = recordPayout.safeParse(input);
-    if (!parsed.success) throw new BadRequestException('Select completed installations and enter the transfer reference.');
-    const { partnerId, installationIds, destinationVersion, reference } = parsed.data;
-    if (new Set(installationIds).size !== installationIds.length) throw new BadRequestException('Select each installation once.');
+    if (!parsed.success) throw new BadRequestException('Select payable items and enter the transfer reference.');
+    const { partnerId, installationIds, rewardIds, destinationVersion, reference } = parsed.data;
+    const totalItems = installationIds.length + rewardIds.length;
+    if (totalItems < 1 || totalItems > 100) throw new BadRequestException('Select between 1 and 100 payable items.');
+    const groups = [
+      { table: 'sales_installations', partnerColumn: 'partner_id', amountColumn: 'commission_paise', ids: installationIds },
+      { table: 'sales_referral_rewards', partnerColumn: 'referrer_partner_id', amountColumn: 'amount_paise', ids: rewardIds }
+    ];
+    if (groups.some(group => new Set(group.ids).size !== group.ids.length)) {
+      throw new BadRequestException('Select each payable item once.');
+    }
 
     return this.database.transaction(async tx => {
       const existing = await tx.execute({ sql: 'SELECT * FROM sales_payouts WHERE reference = ?', args: [reference] });
       const prior = existing.rows[0];
       if (prior) {
-        const linked = await tx.execute({ sql: 'SELECT id FROM sales_installations WHERE payout_id = ?', args: [prior.id] });
-        if (prior.partner_id !== partnerId || prior.destination_version !== destinationVersion || linked.rows.length !== installationIds.length ||
-          linked.rows.some(row => !installationIds.includes(String(row.id)))) throw new ConflictException('This transfer reference already belongs to a different payout.');
+        const changedReference = () => new ConflictException('This transfer reference already belongs to a different payout.');
+        if (prior.partner_id !== partnerId || prior.destination_version !== destinationVersion) throw changedReference();
+        for (const { table, ids } of groups) {
+          const linked = await tx.execute({ sql: `SELECT id FROM ${table} WHERE payout_id = ?`, args: [prior.id] });
+          if (linked.rows.length !== ids.length || linked.rows.some(row => !ids.includes(String(row.id)))) throw changedReference();
+        }
         return { id: prior.id, amountPaise: prior.amount_paise, reference: prior.reference, paidAt: prior.paid_at };
       }
       requiredKey();
@@ -167,27 +185,34 @@ export class SalesPayoutService {
       const destination = readDestination(savedDestination.rows[0]);
       if (destination?.version !== destinationVersion) throw new ConflictException('Payout details changed. Confirm the correct destination before recording this payment.');
       decrypt(destination, partnerId);
-      const placeholders = installationIds.map(() => '?').join(',');
-      const installs = await tx.execute({
-        sql: `SELECT id, commission_paise FROM sales_installations WHERE partner_id = ? AND paid_at IS NULL AND payout_id IS NULL AND id IN (${placeholders})`,
-        args: [partnerId, ...installationIds]
-      });
-      if (installs.rows.length !== installationIds.length) throw new ConflictException('One or more installations are already paid or belong to a different partner.');
-      const amountPaise = installs.rows.reduce((total, row) => total + Number(row.commission_paise), 0);
-      if (!Number.isSafeInteger(amountPaise) || amountPaise <= 0) throw new BadRequestException('There is no payable commission on these installations.');
+      const selectedGroups = groups.filter(group => group.ids.length).map(group => ({
+        ...group,
+        unpaidSelection: `WHERE ${group.partnerColumn} = ? AND paid_at IS NULL AND payout_id IS NULL AND id IN (${group.ids.map(() => '?').join(',')})`
+      }));
+      let amountPaise = 0;
+      for (const { table, amountColumn, ids, unpaidSelection } of selectedGroups) {
+        const selected = await tx.execute({
+          sql: `SELECT ${amountColumn} AS amount FROM ${table} ${unpaidSelection}`, args: [partnerId, ...ids]
+        });
+        if (selected.rows.length !== ids.length) throw new ConflictException('One or more items are already paid or belong to a different partner.');
+        amountPaise += selected.rows.reduce((total, row) => total + Number(row.amount), 0);
+      }
+      if (!Number.isSafeInteger(amountPaise) || amountPaise <= 0) throw new BadRequestException('There is no payable amount on the selected items.');
 
       const id = randomUUID();
       const paidAt = new Date().toISOString();
       await tx.execute({ sql: 'INSERT INTO sales_payouts(id, partner_id, amount_paise, reference, destination_version, recorded_by, paid_at) VALUES (?, ?, ?, ?, ?, ?, ?)', args: [id, partnerId, amountPaise, reference, destinationVersion, adminId, paidAt] });
-      const updated = await tx.execute({
-        sql: `UPDATE sales_installations SET paid_at = ?, payout_id = ? WHERE partner_id = ? AND paid_at IS NULL AND payout_id IS NULL AND id IN (${placeholders})`,
-        args: [paidAt, id, partnerId, ...installationIds]
-      });
-      if (updated.rowsAffected !== installationIds.length) throw new ConflictException('Installation payout status changed. Refresh before recording.');
+      for (const { table, ids, unpaidSelection } of selectedGroups) {
+        const updated = await tx.execute({
+          sql: `UPDATE ${table} SET paid_at = ?, payout_id = ? ${unpaidSelection}`, args: [paidAt, id, partnerId, ...ids]
+        });
+        if (updated.rowsAffected !== ids.length) throw new ConflictException('Payout items changed. Refresh before recording.');
+      }
       await tx.execute({
         sql: `INSERT INTO audit_logs(id, actor_user_id, actor_role, action, entity_type, entity_id, summary)
               VALUES (?, ?, 'ADMIN', 'SALES_PAYOUT_RECORDED', 'sales_payout', ?, ?)`,
-        args: [randomUUID(), adminId, id, JSON.stringify({ partnerId, amountPaise, installationCount: installationIds.length })]
+        args: [randomUUID(), adminId, id, JSON.stringify({ partnerId, amountPaise,
+          installationCount: installationIds.length, rewardCount: rewardIds.length })]
       });
       return { id, amountPaise, reference, paidAt };
     });

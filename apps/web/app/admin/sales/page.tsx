@@ -53,6 +53,30 @@ export default function AdminSalesPage() {
   useEffect(() => { void load(); }, [load]);
   useEffect(() => { if (section === 'payouts') payoutHeading.current?.focus(); }, [section]);
 
+  const ledgerReady = ledger !== null;
+  useEffect(() => {
+    function openPartnerApplications() { setSection('partners'); }
+    function followReviewLink() {
+      if (window.location.hash === '#sales-partners-heading') openPartnerApplications();
+    }
+    function refreshPartnerApplications() {
+      openPartnerApplications();
+      void load();
+    }
+    followReviewLink();
+    window.addEventListener('hashchange', followReviewLink);
+    window.addEventListener('bsp-review-sales-access', refreshPartnerApplications);
+    return () => {
+      window.removeEventListener('hashchange', followReviewLink);
+      window.removeEventListener('bsp-review-sales-access', refreshPartnerApplications);
+    };
+  }, [load]);
+  useEffect(() => {
+    if (ledgerReady && section === 'partners' && window.location.hash === '#sales-partners-heading') {
+      document.getElementById('sales-partners-heading')?.scrollIntoView();
+    }
+  }, [ledgerReady, section]);
+
   if (!ledger && loading) return <WorkspaceLoader />;
 
   const partners = ledger?.partners ?? [];
@@ -63,19 +87,27 @@ export default function AdminSalesPage() {
   const balance = partners.reduce((total, partner) => total + partner.balancePaise, 0);
   const paid = partners.reduce((total, partner) => total + partner.paidPaise, 0);
 
-  function markPaid(installationIds: string[], paidAt: string) {
+  function markPaid(installationIds: string[], paidAt: string, partnerId: string, referralPaise: number) {
     const ids = new Set(installationIds);
     setLedger(current => {
       if (!current) return current;
-      const payoutsByPartner = new Map<string, number>();
+      let installationPaise = 0;
       const installations = current.installations.map(row => {
-        if (!ids.has(row.id) || row.paidAt) return row;
-        payoutsByPartner.set(row.partnerId, (payoutsByPartner.get(row.partnerId) ?? 0) + row.commissionPaise);
+        if (row.partnerId !== partnerId || !ids.has(row.id) || row.paidAt) return row;
+        installationPaise += row.commissionPaise;
         return { ...row, paidAt };
       });
       const partners = current.partners.map(partner => {
-        const amount = payoutsByPartner.get(partner.id);
-        return amount ? { ...partner, paidPaise: partner.paidPaise + amount, balancePaise: partner.balancePaise - amount } : partner;
+        if (partner.id !== partnerId) return partner;
+        const unpaidReferralPaise = Math.max(0, partner.referralEarnedPaise - partner.referralPaidPaise);
+        const appliedReferralPaise = Math.min(referralPaise, unpaidReferralPaise);
+        const amount = installationPaise + appliedReferralPaise;
+        return {
+          ...partner,
+          paidPaise: partner.paidPaise + amount,
+          balancePaise: partner.balancePaise - amount,
+          referralPaidPaise: partner.referralPaidPaise + appliedReferralPaise
+        };
       });
       return { partners, installations };
     });
@@ -105,8 +137,8 @@ export default function AdminSalesPage() {
         <section className="admin-metric-grid" aria-label="Sales overview">
           <article><span>Applications to review</span><strong>{pending}</strong></article>
           <article><span>Credited installations</span><strong>{installations.length}</strong></article>
-          <article><span>Unpaid commissions</span><strong>{salesMoney(balance)}</strong></article>
-          <article><span>Paid commissions</span><strong>{salesMoney(paid)}</strong></article>
+          <article><span>Awaiting payout</span><strong>{salesMoney(balance)}</strong></article>
+          <article><span>Total paid</span><strong>{salesMoney(paid)}</strong></article>
         </section>
         <nav className={styles.sectionNav} aria-label="Sales controls">
           {sections.map(([key, label]) => <button key={key} type="button" className="btn" aria-pressed={section === key} onClick={() => setSection(key)}>{label}</button>)}

@@ -39,7 +39,7 @@ const database = {
 };
 const email = uid => `${uid}@example.test`;
 const verified = new Set(['admin', 'partner-b']);
-const users = new Set(['admin', 'partner-a', 'partner-b', 'owner-cash', 'owner-online', 'owner-pending', 'owner-mismatch', 'owner-legacy']);
+const users = new Set(['admin', 'partner-a', 'partner-b', 'owner-cash', 'owner-online', 'owner-pending', 'owner-mismatch', 'owner-legacy', 'owner-referral', 'owner-correction']);
 const firebase = {
   async verifyIdToken(uid) {
     if (!users.has(uid)) throw new UnauthorizedException('Unknown test account');
@@ -82,6 +82,16 @@ async function addBusiness(key, method, status, mode = 'sandbox') {
   }
 }
 
+async function finishCashInstallation(applicationId, uid, orgId, businessName) {
+  await execute("UPDATE owner_applications SET status = 'APPROVED' WHERE id = ?", [applicationId]);
+  await execute(`UPDATE installation_checkout_sessions SET status = 'COLLECTED', collected_at = '2026-12-05', collected_by = 'admin'
+    WHERE application_id = ?`, [applicationId]);
+  await execute(`INSERT INTO organizations(id, name, slug, owner_user_id, status)
+    VALUES (?, ?, ?, ?, 'ACTIVE')`, [orgId, businessName, orgId, uid]);
+  await execute(`INSERT INTO organization_members(id, organization_id, user_id, role)
+    VALUES (?, ?, ?, 'OWNER')`, [orgId, orgId, uid]);
+}
+
 let app;
 try {
   await applyMigrations(client, fileURLToPath(new URL('../migrations', import.meta.url)));
@@ -114,6 +124,8 @@ try {
   const applied = await call('/sales/application', 'partner-a', 'POST', application);
   assert.equal(applied.status, 201, JSON.stringify(applied.body));
   const partnerId = applied.body.data.id;
+  const partnerCode = applied.body.data.partnerCode;
+  assert.match(partnerCode, /^SP-[\dA-F]{16}$/);
   assert.equal(applied.body.data.status, 'PENDING');
   assert.equal((await call('/sales/application', 'partner-a', 'POST', application)).body.data.id, partnerId);
   const auth = new AuthService(database);
@@ -137,14 +149,37 @@ try {
   verified.add('partner-a');
   assert.equal((await call('/sales/dashboard', 'partner-a')).status, 403);
   assert.equal((await approve(partnerId)).body.data.status, 'APPROVED');
-  const second = await call('/sales/application', 'partner-b', 'POST', application);
+  const referralApplication = { ...application, phone: '9876500002', referralCode: partnerCode.toLowerCase() };
+  assert.equal((await call('/sales/application', 'partner-b', 'POST', { ...referralApplication, referralCode: 'SP-0000000000000000' })).status, 400);
+  assert.equal((await call('/sales/application', 'partner-b', 'POST', { ...referralApplication, phone: application.phone })).status, 400);
+  const second = await call('/sales/application', 'partner-b', 'POST', referralApplication);
+  assert.equal(second.status, 201, JSON.stringify(second.body));
   const secondId = second.body.data.id;
+  const secondCode = second.body.data.partnerCode;
+  assert.match(secondCode, /^SP-[\dA-F]{16}$/);
+  assert.notEqual(secondCode, partnerCode);
+  assert.equal((await call('/sales/application', 'partner-b', 'POST', referralApplication)).body.data.id, secondId);
+  assert.equal((await call('/sales/application', 'partner-b', 'POST', { ...referralApplication, referralCode: secondCode })).status, 409);
   assert.equal((await approve(secondId)).status, 200);
+
+  const shopApplication = {
+    ownerName: 'Referral Owner', businessName: 'Referral Test Shop', phone: '9876500099', state: 'Delhi', address: 'Test address',
+    preferredLanguage: 'en', installationPackageCode: 'SCH_58MM', installationPaymentMethod: 'CASH_ON_INSTALLATION',
+    termsVersion: 'test', termsAccepted: true, installerCode: secondCode.toLowerCase()
+  };
+  const shopRequest = { firebaseUid: 'owner-referral', firebaseEmail: email('owner-referral') };
+  await assert.rejects(auth.submitOwnerApplication(shopRequest, { ...shopApplication, installerCode: 'SP-0000000000000000' }),
+    error => error.getStatus?.() === 400);
+  const { applicationId: shopApplicationId } = await auth.submitOwnerApplication(shopRequest, shopApplication);
+  assert.equal((await auth.ownerApplication('owner-referral')).installer_code, secondCode);
+  assert.equal((await auth.submitOwnerApplication(shopRequest, shopApplication)).applicationId, shopApplicationId);
+  await assert.rejects(auth.submitOwnerApplication(shopRequest, { ...shopApplication, installerCode: partnerCode }),
+    error => error.getStatus?.() === 409);
 
   await execute(`INSERT INTO sales_training(id, title, object_key, duration_seconds, required, published, created_by)
     VALUES ('training', 'Required fixture', 'fixture.mp4', 5, 1, 1, 'admin')`);
-  const add = (organizationId, selectedPartner = partnerId) => call('/admin/sales/installations', 'admin', 'POST', {
-    partnerId: selectedPartner, organizationId, commissionPaise: 12345, reference: 'Fixture paper receipt'
+  const add = (organizationId, selectedPartner = partnerId, installerOverrideReason) => call('/admin/sales/installations', 'admin', 'POST', {
+    partnerId: selectedPartner, organizationId, commissionPaise: 12345, reference: 'Fixture paper receipt', installerOverrideReason
   });
   assert.equal((await add('cash')).status, 400);
   await execute("INSERT INTO sales_training_completion(partner_id, training_id) VALUES (?, 'training'), (?, 'training')", [partnerId, secondId]);
@@ -154,6 +189,7 @@ try {
   assert.deepEqual(eligibility, { cash: 'PAID', legacy: 'LEGACY_REVIEW', online: 'PAID', mismatch: 'PAYMENT_PENDING', pending: 'PAYMENT_PENDING' });
   assert.equal((await add('pending')).status, 400);
   assert.equal((await add('mismatch')).status, 400);
+  assert.equal((await call('/sales/dashboard', 'partner-a')).body.data.summary.referralEarnedPaise, 0);
   const installation = await add('cash');
   assert.equal(installation.status, 201, JSON.stringify(installation.body));
   assert.equal(installation.body.data.ownerEmail, email('owner-cash'));
@@ -165,21 +201,65 @@ try {
     VALUES ('same-checkout', 'same-checkout', 'owner-cash', 'OWNER')`);
   assert.equal((await add('same-checkout', secondId)).status, 400);
   assert.equal((await add('online', secondId)).status, 201);
+  assert.equal((await add('online', secondId)).status, 201);
   assert.equal((await add('legacy')).status, 201);
+  await finishCashInstallation(shopApplicationId, 'owner-referral', 'referral', 'Referral Test Shop');
+  const claimed = (await call('/admin/sales/organizations?search=Referral', 'admin')).body.data[0];
+  assert.equal(claimed.installerPartnerId, secondId);
+  assert.equal(claimed.installerCode, secondCode);
+  assert.equal((await add('referral')).status, 409);
+  const secondInstallation = await add('referral', secondId);
+  assert.equal(secondInstallation.status, 201, JSON.stringify(secondInstallation.body));
   const dashboard = (await call('/sales/dashboard', 'partner-a')).body.data;
-  assert.deepEqual(dashboard.summary, { installations: 2, earnedPaise: 24690, paidPaise: 0, balancePaise: 24690 });
+  assert.deepEqual(dashboard.summary, {
+    installations: 2, earnedPaise: 34690, paidPaise: 0, balancePaise: 34690, referralEarnedPaise: 10000, referralPaidPaise: 0
+  });
   assert.deepEqual(dashboard.installations.map(row => row.organizationId).sort(), ['cash', 'legacy']);
   assert.ok(dashboard.installations.every(row => !('ownerEmail' in row) && !('ownerPhone' in row)));
+  assert.equal(dashboard.referralRewards.length, 1);
+  assert.equal(dashboard.referralRewards[0].amountPaise, 10000);
+  assert.equal((await call('/sales/dashboard', 'partner-b')).body.data.referralRewards.length, 0);
   const adminRows = (await call('/admin/sales/installations', 'admin')).body.data;
-  assert.equal(adminRows.length, 3);
+  assert.equal(adminRows.length, 4);
   assert.ok(adminRows.every(row => row.ownerName && row.ownerEmail && row.ownerPhone && row.partnerId));
+  process.env.SALES_PAYOUT_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString('base64');
+  assert.equal((await call('/sales/payout', 'partner-a', 'PUT', { method: 'UPI', upiId: 'fixture@payments' })).status, 200);
+  const payoutView = (await call(`/admin/sales/partners/${partnerId}/payout`, 'admin')).body.data;
+  assert.equal(payoutView.referralRewards[0].id, dashboard.referralRewards[0].id);
+  const referralPayout = { partnerId, rewardIds: [payoutView.referralRewards[0].id], destinationVersion: payoutView.version, reference: 'TEST-REFERRAL-PAID' };
+  const recorded = await call('/admin/sales/payouts', 'admin', 'POST', referralPayout);
+  assert.equal(recorded.status, 201, JSON.stringify(recorded.body));
+  assert.equal(recorded.body.data.amountPaise, 10000);
+  assert.equal((await call('/admin/sales/payouts', 'admin', 'POST', referralPayout)).body.data.id, recorded.body.data.id);
+  assert.equal((await call('/admin/sales/payouts', 'admin', 'POST', { ...referralPayout, reference: 'TEST-REFERRAL-AGAIN' })).status, 409);
+  const paidSummary = (await call('/sales/dashboard', 'partner-a')).body.data.summary;
+  assert.equal(paidSummary.referralPaidPaise, 10000);
+  assert.equal(paidSummary.balancePaise, 24690);
+  const correctionUid = 'owner-correction';
+  const { applicationId: correctionApplicationId } = await auth.submitOwnerApplication({ firebaseUid: correctionUid, firebaseEmail: email(correctionUid) },
+    { ...shopApplication, businessName: 'Correction Test Shop', installerCode: partnerCode });
+  await finishCashInstallation(correctionApplicationId, correctionUid, 'correction', 'Correction Test Shop');
+  assert.equal((await add('correction', secondId)).status, 409);
+  assert.equal((await add('correction', partnerId, 'An override is unnecessary')).status, 400);
+  const reason = 'Owner confirmed the second partner installed the shop.';
+  const correction = await add('correction', secondId, reason);
+  assert.equal(correction.status, 201, JSON.stringify(correction.body));
+  assert.equal(correction.body.data.installerOverrideReason, reason);
+  assert.equal((await add('correction', secondId, reason)).body.data.id, correction.body.data.id);
+  assert.equal((await add('correction', secondId, 'A different correction should fail.')).status, 409);
+  assert.equal((await auth.ownerApplication(correctionUid)).installer_code, partnerCode);
+  const audit = (await execute("SELECT summary FROM audit_logs WHERE action = 'SALES_INSTALLATION_VERIFIED' AND entity_id = ?", [correction.body.data.id])).rows[0];
+  assert.equal(JSON.parse(audit.summary).claimedInstallerPartnerId, partnerId);
+  assert.equal(JSON.parse(audit.summary).installerOverrideReason, reason);
+  assert.equal((await call('/sales/dashboard', 'partner-a')).body.data.referralRewards.length, 1);
   const review = await call(`/admin/sales/partners/${partnerId}`, 'admin', 'PATCH', { status: 'SUSPENDED' });
   assert.equal(review.status, 200);
   assert.equal((await call('/sales/dashboard', 'partner-a')).status, 403);
   assert.equal((await call('/sales/me', 'partner-a')).body.data.status, 'SUSPENDED');
-  assert.equal((await execute("SELECT count(*) AS count FROM audit_logs WHERE action = 'SALES_INSTALLATION_VERIFIED'")).rows[0].count, 3);
-  console.log('Sales core smoke test passed (signup, approval, installation evidence, earnings and partner isolation).');
+  assert.equal((await execute("SELECT count(*) AS count FROM audit_logs WHERE action = 'SALES_INSTALLATION_VERIFIED'")).rows[0].count, 5);
+  console.log('Sales core smoke passed (approval, installer code, audited corrections, first-install reward and payout replay).');
 } finally {
+  delete process.env.SALES_PAYOUT_ENCRYPTION_KEY;
   await app?.close();
   client.close();
 }

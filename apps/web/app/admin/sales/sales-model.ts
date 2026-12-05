@@ -13,6 +13,9 @@ export type Partner = {
   paidPaise: number;
   balancePaise: number;
   trainingComplete: boolean;
+  partnerCode: string | null;
+  referralEarnedPaise: number;
+  referralPaidPaise: number;
 };
 
 export type Business = {
@@ -26,6 +29,9 @@ export type Business = {
   eligible: boolean;
   eligibility: 'ALREADY_ATTRIBUTED' | 'OWNER_REVIEW' | 'PAID' | 'LEGACY_REVIEW' | 'PAYMENT_PENDING';
   partnerName: string | null;
+  installerPartnerId: string | null;
+  installerPartnerName: string | null;
+  installerCode: string | null;
 };
 
 export type Installation = {
@@ -56,6 +62,7 @@ export type Payout = {
   version: string | null;
   details: PayoutDestination | null;
   history: { id: string; amountPaise: number; reference: string; paidAt: string }[];
+  referralRewards: { id: string; amountPaise: number; referredPartnerName: string; createdAt: string; paidAt: string | null }[];
 };
 
 export type TrainingVideo = {
@@ -98,9 +105,10 @@ function csv(rows: (string | number | null)[][]) {
 
 export function partnersCsv(partners: Partner[]) {
   return csv([
-    ['Partner', 'Email', 'Phone', 'Status', 'Required training', 'Verified installations', 'Earned (INR)', 'Paid (INR)', 'Balance (INR)', 'Applied on'],
+    ['Partner', 'Email', 'Phone', 'Status', 'Required training', 'Verified installations', 'Earned (INR)', 'Paid (INR)', 'Balance (INR)', 'Applied on', 'Partner code', 'Referral rewards earned (INR)', 'Referral rewards paid (INR)'],
     ...partners.map(partner => [partner.name, partner.email, partner.phone, partner.status, partner.trainingComplete ? 'Up to date' : 'Pending', partner.installations,
-      partner.earnedPaise / 100, partner.paidPaise / 100, partner.balancePaise / 100, partner.createdAt])
+      partner.earnedPaise / 100, partner.paidPaise / 100, partner.balancePaise / 100, partner.createdAt,
+      partner.partnerCode, (partner.referralEarnedPaise ?? 0) / 100, (partner.referralPaidPaise ?? 0) / 100])
   ]);
 }
 

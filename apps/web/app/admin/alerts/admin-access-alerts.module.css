@@ -1,0 +1,61 @@
+.alerts {
+  position: fixed;
+  z-index: 45;
+  right: max(16px, env(safe-area-inset-right));
+  bottom: max(16px, env(safe-area-inset-bottom));
+}
+
+.trigger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  min-height: 46px;
+  border: 1px solid #2c4780;
+  border-radius: 12px;
+  padding: 8px 14px;
+  color: #fff;
+  background: #14264a;
+  box-shadow: 0 8px 22px #12264a33;
+  font: inherit;
+  font-weight: 750;
+  cursor: pointer;
+}
+
+.trigger:hover { background: #203e74; }
+.trigger:focus-visible, .close:focus-visible, .item:focus-visible { outline: 3px solid #3f73e3; outline-offset: 2px; }
+.badge { border-radius: 99px; padding: 3px 7px; background: #f4bd50; color: #2a1a05; font-size: 12px; }
+
+.drawer {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  right: 0;
+  width: min(440px, calc(100vw - 32px));
+  max-height: min(70dvh, 640px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid #d7e0f0;
+  border-radius: 16px;
+  padding: 16px;
+  background: #fff;
+  color: #152242;
+  box-shadow: 0 16px 40px #12264a3b;
+}
+
+.heading { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; }
+.heading h2 { margin: 0; font-size: 20px; }
+.heading p { margin: 4px 0 10px; color: #4e6385; font-size: 13px; }
+.close { min-width: 36px; min-height: 36px; border: 0; border-radius: 8px; color: #152242; background: #edf3fb; font-size: 20px; cursor: pointer; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.controls button { padding: 7px 10px; min-height: 36px; font-size: 12px; }
+.controls a { color: #244cae; font-weight: 700; font-size: 13px; }
+.support { margin: 8px 0; color: #4e6385; font-size: 12px; }
+.warning { border-radius: 8px; padding: 8px 10px; background: #fff5db; color: #65410b; font-size: 13px; }
+.requests { margin: 12px 0; padding: 0; list-style: none; }
+.requests li + li { border-top: 1px solid #e4ebf5; }
+.item { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 10px 8px; border-radius: 8px; color: inherit; text-decoration: none; }
+.item:hover { background: #f0f5ff; }
+.item strong { display: block; overflow-wrap: anywhere; }
+.item small { display: block; margin-top: 3px; color: #4e6385; }
+.new { padding: 4px 7px; border-radius: 99px; background: #eaf1ff; color: #244cae; font-size: 11px; font-weight: 800; }
+.empty { padding: 8px 0; color: #4e6385; }

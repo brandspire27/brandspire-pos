@@ -99,14 +99,38 @@ try {
   process.env.SALES_PAYOUT_ENCRYPTION_KEY = Buffer.alloc(32, 8).toString('base64');
   await assert.rejects(payout.record(admin, record), status(503));
   process.env.SALES_PAYOUT_ENCRYPTION_KEY = key;
-  assert.deepEqual((await sales.dashboard(partner)).summary, { installations: 2, earnedPaise: 21003, paidPaise: 0, balancePaise: 21003 });
+  assert.deepEqual((await sales.dashboard(partner)).summary, {
+    installations: 2, earnedPaise: 21003, paidPaise: 0, balancePaise: 21003, referralEarnedPaise: 0, referralPaidPaise: 0
+  });
   const paid = await payout.record(admin, record);
   assert.equal(paid.amountPaise, 21003);
   assert.deepEqual(await payout.record(admin, { ...record, reference: record.reference.toLowerCase() }), paid);
   await assert.rejects(payout.record(admin, { ...record, reference: 'FIXTURE-REPLAY-002' }), status(409));
   await assert.rejects(payout.record(admin, { ...record, installationIds: [installments[0]] }), status(409));
-  assert.deepEqual((await sales.dashboard(partner)).summary, { installations: 2, earnedPaise: 21003, paidPaise: 21003, balancePaise: 0 });
+  assert.deepEqual((await sales.dashboard(partner)).summary, {
+    installations: 2, earnedPaise: 21003, paidPaise: 21003, balancePaise: 0, referralEarnedPaise: 0, referralPaidPaise: 0
+  });
   assert.equal((await payout.own(other)).history.length, 0);
+  const rewardId = randomUUID();
+  await sql(`INSERT INTO sales_referral_rewards(id, referrer_partner_id, referred_partner_id, installation_id, amount_paise)
+    VALUES (?, ?, ?, ?, 10000)`, [rewardId, partnerId, otherId, installments[2]]);
+  const more = randomUUID();
+  const mixedOrg = randomUUID();
+  await sql('INSERT INTO organizations(id, name, slug, owner_user_id) VALUES (?, ?, ?, ?)', [mixedOrg, 'Fixture Mixed Shop', 'fixture-mixed-shop', 'fixture-owner']);
+  await sql(`INSERT INTO sales_installations(id, partner_id, organization_id, commission_paise, reference, created_by)
+    VALUES (?, ?, ?, 6500, 'fixture-mixed', ?)`, [more, partnerId, mixedOrg, admin]);
+  await payout.save(other, { method: 'UPI', upiId: 'fixture-other@payments' });
+  const otherPayout = await payout.reveal(otherId, admin);
+  await assert.rejects(payout.record(admin, {
+    partnerId: otherId, rewardIds: [rewardId], reference: 'FIXTURE-FOREIGN-REWARD', destinationVersion: otherPayout.version
+  }), status(409));
+  const mixedRecord = { ...record, installationIds: [more], rewardIds: [rewardId], reference: 'FIXTURE-MIXED-PAYOUT' };
+  const mixed = await payout.record(admin, mixedRecord);
+  assert.equal(mixed.amountPaise, 16500);
+  assert.deepEqual(await payout.record(admin, mixedRecord), mixed);
+  const mixedSummary = (await sales.dashboard(partner)).summary;
+  assert.equal(mixedSummary.referralPaidPaise, 10000);
+  assert.equal(mixedSummary.balancePaise, 0);
 
   const fields = { title: 'How to set up a shop', description: 'Owner guide', required: 'true', durationSeconds: '25' };
   await assert.rejects(training.upload(admin, fields, { mimetype: 'image/png', buffer: Buffer.alloc(32) }), status(400));

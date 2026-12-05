@@ -9,6 +9,7 @@ import { getFirebaseAuth } from '@/lib/firebase';
 import { signOut } from 'firebase/auth';
 import { adminDate, adminMoney, adminRequest } from '@/lib/admin-api';
 import { installationPackageName, installationPrinterType } from '@/lib/installation-api';
+import { OWNER_REVIEW_EVENT } from './alerts/admin-access-alerts';
 
 type Application = {
   id: string;
@@ -134,6 +135,18 @@ export default function AdminPage() {
   }, [router]);
 
   useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    function refreshQueue() {
+      if (!loading && !workingId) void load();
+    }
+    window.addEventListener(OWNER_REVIEW_EVENT, refreshQueue);
+    return () => window.removeEventListener(OWNER_REVIEW_EVENT, refreshQueue);
+  }, [load, loading, workingId]);
+  useEffect(() => {
+    if (!loading && window.location.hash === '#applications') {
+      document.getElementById('applications')?.scrollIntoView();
+    }
+  }, [loading]);
 
   function updateDraft(application: Application, updates: Partial<ApprovalDraft>) {
     setDrafts((current) => ({

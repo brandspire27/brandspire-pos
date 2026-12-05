@@ -9,6 +9,8 @@ import { ApiRequestError, authenticatedApiRequest, getFirebaseAuth } from '@/lib
 import { createInstallationCheckout, installationPackages, type InstallationPackageCode, type InstallationPaymentMethod } from '@/lib/installation-api';
 import { ensureCashfreeCheckout } from '@/lib/subscription-api';
 import PasswordInput from '@/components/auth/PasswordInput';
+import SalesPartnerCodeField from '@/components/auth/SalesPartnerCodeField';
+import { optionalSalesPartnerCode } from '@/lib/sales-partner-code';
 
 const TERMS_VERSION = 'BRANDSPIRE_POS_TERMS_2026_08_27_V1';
 
@@ -49,6 +51,14 @@ export default function SignupPage() {
       setError('Please choose how to pay the installation charge.');
       setLoading(false); return;
     }
+    let installerCode: string | undefined;
+    try {
+      installerCode = optionalSalesPartnerCode(form.get('installerCode'), 'installer');
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Check your installer code.');
+      (event.currentTarget.elements.namedItem('installerCode') as HTMLInputElement).focus();
+      setLoading(false); return;
+    }
     try {
       const auth = getFirebaseAuth();
       const credential = await createUserWithEmailAndPassword(auth, email, password).catch(async reason => {
@@ -72,6 +82,7 @@ export default function SignupPage() {
           preferredLanguage: String(form.get('language') ?? 'en'),
           installationPackageCode: packageCode,
           installationPaymentMethod: paymentMethod,
+          installerCode,
           termsVersion: TERMS_VERSION,
           termsAccepted: true
         })
@@ -151,6 +162,7 @@ export default function SignupPage() {
               <h2 id="installation-heading">Choose a printer package</h2>
               <p>Select the package and payment method to complete your application. Cashfree payments are verified before approval; cash is collected at installation.</p>
             </div>
+            <SalesPartnerCodeField field="installerCode" />
             <div className="installation-package-grid" role="radiogroup" aria-label="Printer installation package">
               {installationPackages.map(item => (
                 <label className={`installation-package${installationPackageCode === item.code ? ' selected' : ''}`} key={item.code}>

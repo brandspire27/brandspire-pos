@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { FirebaseRequest } from '../common/firebase-auth.guard';
 import { TursoService } from '../database/turso.service';
 import { installationPackages } from '../payments/installation-packages';
+import { findApprovedPartnerCode, optionalPartnerCode } from '../sales/sales-partner-code';
 
 const applicationSchema = z.object({
   ownerName: z.string().trim().min(2).max(120),
@@ -16,6 +17,7 @@ const applicationSchema = z.object({
   preferredLanguage: z.enum(['en', 'hi', 'hinglish']),
   installationPackageCode: z.enum(['SCH_58MM', 'STANDARD_58MM', 'STANDARD_80MM', 'AUTO_CUTTER_80MM']),
   installationPaymentMethod: z.enum(['CASHFREE', 'CASH_ON_INSTALLATION']),
+  installerCode: optionalPartnerCode('Enter the installer code in the format shown.'),
   termsVersion: z.string().trim().min(1).max(100),
   termsAccepted: z.literal(true)
 });
@@ -63,15 +65,22 @@ export class AuthService {
         throw new ConflictException('Use a separate owner account to apply for a new shop. This sign-in is already linked to a workspace.');
       }
       const existing = await tx.execute({
-        sql: `SELECT id, status, installation_package_code, installation_payment_method
-              FROM owner_applications WHERE auth_user_id = ? LIMIT 1`,
+        sql: `SELECT a.id, a.status, a.installation_package_code, a.installation_payment_method,
+                     a.installation_partner_id, p.partner_code
+              FROM owner_applications a LEFT JOIN sales_partners p ON p.id = a.installation_partner_id
+              WHERE a.auth_user_id = ? LIMIT 1`,
         args: [userId]
       });
       const current = existing.rows[0] as unknown as {
         id: string; status: string; installation_package_code: string | null; installation_payment_method: string | null;
+        installation_partner_id: string | null; partner_code: string | null;
       } | undefined;
       if (current) {
         if (current.status !== 'PENDING') throw new BadRequestException('This owner application has already been reviewed.');
+        if (values.installerCode && current.partner_code !== values.installerCode &&
+            (current.installation_partner_id || current.installation_package_code)) {
+          throw new ConflictException('The installer code cannot be changed after the application is submitted.');
+        }
         if (current.installation_package_code) {
           if (current.installation_package_code !== values.installationPackageCode ||
               current.installation_payment_method !== values.installationPaymentMethod) {
@@ -79,12 +88,20 @@ export class AuthService {
           }
           return { applicationId: current.id, alreadySubmitted: true };
         }
+      }
+      let installerId = current?.installation_partner_id ?? null;
+      if (values.installerCode && !installerId) {
+        const installer = await findApprovedPartnerCode(tx, values.installerCode);
+        if (!installer) throw new BadRequestException('That installer code is unavailable. Check it with your Sales Partner or leave it blank.');
+        installerId = String(installer.id);
+      }
+      if (current) {
         const updated = await tx.execute({
           sql: `UPDATE owner_applications SET installation_package_code = ?, installation_amount = ?,
-                installation_payment_method = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                installation_payment_method = ?, installation_partner_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                 WHERE id = ? AND status = 'PENDING' AND installation_package_code IS NULL
                   AND installation_payment_method IS NULL`,
-          args: [values.installationPackageCode, packageDetails.amount, values.installationPaymentMethod, current.id]
+          args: [values.installationPackageCode, packageDetails.amount, values.installationPaymentMethod, installerId, current.id]
         });
         if (updated.rowsAffected !== 1) throw new ConflictException('The application changed. Reload its status before continuing.');
       }
@@ -102,12 +119,12 @@ export class AuthService {
           sql: `INSERT INTO owner_applications(
                   id, auth_user_id, email, owner_name, business_name, phone, business_type, gstin, state, address,
                   preferred_language, terms_version, terms_accepted_at, status, installation_package_code,
-                  installation_amount, installation_payment_method
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)`,
+                  installation_amount, installation_payment_method, installation_partner_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?)`,
           args: [id, userId, email, values.ownerName, values.businessName, values.phone,
             values.businessType || null, values.gstin.toUpperCase() || null, values.state, values.address,
             values.preferredLanguage, values.termsVersion, now, values.installationPackageCode, packageDetails.amount,
-            values.installationPaymentMethod]
+            values.installationPaymentMethod, installerId]
         });
         await tx.execute({
           sql: `INSERT INTO terms_acceptances(id, user_id, application_id, terms_version, accepted_at) VALUES (?, ?, ?, ?, ?)`,
@@ -129,12 +146,12 @@ export class AuthService {
   async ownerApplication(uid: string) {
     const result = await this.database.execute(
       `SELECT a.business_name, a.owner_name, a.status, a.admin_note, a.created_at,
-         a.installation_package_code, a.installation_amount, a.installation_payment_method,
+         a.installation_package_code, a.installation_amount, a.installation_payment_method, p.partner_code AS installer_code,
          (SELECT s.status FROM installation_checkout_sessions s WHERE s.application_id = a.id ORDER BY s.created_at DESC LIMIT 1) AS installation_payment_status,
          (SELECT s.provider_order_id FROM installation_checkout_sessions s WHERE s.application_id = a.id ORDER BY s.created_at DESC LIMIT 1) AS installation_order_id,
          (SELECT s.paid_at FROM installation_checkout_sessions s WHERE s.application_id = a.id ORDER BY s.created_at DESC LIMIT 1) AS installation_paid_at,
          (SELECT s.collected_at FROM installation_checkout_sessions s WHERE s.application_id = a.id ORDER BY s.created_at DESC LIMIT 1) AS installation_collected_at
-       FROM owner_applications a WHERE a.auth_user_id = ? LIMIT 1`,
+       FROM owner_applications a LEFT JOIN sales_partners p ON p.id = a.installation_partner_id WHERE a.auth_user_id = ? LIMIT 1`,
       [uid]
     );
     return (result.rows[0] as Record<string, unknown> | undefined) ?? null;

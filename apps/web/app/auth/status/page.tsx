@@ -136,6 +136,7 @@ function ApplicationStatusPageContent() {
             {application.installation_package_code && (
               <div className="installation-status">
                 <strong>{installationPackageName(application.installation_package_code)}</strong>
+                {application.installer_code && <span>Installer code {application.installer_code}</span>}
                 <span>Installation charge: ₹{Number(application.installation_amount ?? 0).toLocaleString('en-IN')}</span>
                 {application.installation_payment_method === 'CASH_ON_INSTALLATION' ? (
                   <span>{application.installation_payment_status === 'COLLECTED' ? 'Cash collected' : 'Cash on installation · due at installation'}</span>

@@ -129,6 +129,7 @@
 .destination { margin-top: 14px; background: #f8faff; }
 .listRow > div, .destination > div { min-width: 0; overflow-wrap: anywhere; }
 .listRow p, .destination p { margin: 4px 0 0; color: var(--partner-muted); line-height: 1.4; font-size: .9rem; }
+.destination .partnerCode { color: var(--partner-blue); font-family: ui-monospace, monospace; font-size: 1.08rem; font-weight: 700; }
 .subheading { margin: 24px 0 10px; }
 .status, .goodStatus, .attentionStatus { display: inline-flex; border-radius: 999px; padding: 5px 9px; font-size: .78rem; font-weight: 700; white-space: nowrap; }
 .status { color: #26477c; background: #e8f0ff; }

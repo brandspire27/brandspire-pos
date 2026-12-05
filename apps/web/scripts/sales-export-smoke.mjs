@@ -18,6 +18,9 @@ const partner = {
   earnedPaise: 25_110,
   paidPaise: 0,
   balancePaise: 25_110,
+  partnerCode: 'SP-1234ABCDEF901234',
+  referralEarnedPaise: 10_000,
+  referralPaidPaise: 0,
   createdAt: '2026-12-05T00:00:00Z',
   note: 'PRIVATE-REVIEW-NOTE',
   details: { accountNumber: 'PRIVATE-ACCOUNT' }
@@ -25,6 +28,7 @@ const partner = {
 const partners = partnersCsv([partner]);
 assert.ok(partners.startsWith('\uFEFF"Partner"'));
 assert.ok(partners.includes(`"' =""formula""","sales@example.test","'+919000000001","APPROVED","Up to date",1,251.1,0,251.1`));
+assert.ok(partners.includes('"SP-1234ABCDEF901234",100,0'));
 assert.doesNotMatch(partners, /PRIVATE-/);
 
 const installation = {

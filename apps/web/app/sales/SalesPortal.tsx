@@ -4,11 +4,14 @@ import Link from 'next/link';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { createUserWithEmailAndPassword, onAuthStateChanged, sendEmailVerification, signInWithEmailAndPassword, signOut, type User } from 'firebase/auth';
 import PasswordInput from '@/components/auth/PasswordInput';
+import SalesPartnerCodeField from '@/components/auth/SalesPartnerCodeField';
 import WorkspaceLogo from '@/components/pos/WorkspaceLogo';
 import { signInErrorMessage } from '@/lib/auth-error-message';
 import { getFirebaseAuth, wakeApiForSignIn } from '@/lib/firebase';
+import { optionalSalesPartnerCode } from '@/lib/sales-partner-code';
 import PartnerGuides from './PartnerGuides';
 import PartnerPayout from './PartnerPayout';
+import PartnerReferrals from './PartnerReferrals';
 import PartnerTraining from './PartnerTraining';
 import { rupees, salesDate, salesError, salesRequest, type Partner, type SalesDashboard } from './sales-api';
 import styles from './portal.module.css';
@@ -21,8 +24,8 @@ const statusCopy = {
 };
 
 type Mode = 'signup' | 'login';
-type Tab = 'Overview' | 'Training' | 'Guides' | 'Payouts';
-const tabs: Tab[] = ['Overview', 'Training', 'Guides', 'Payouts'];
+type Tab = 'Overview' | 'Referrals' | 'Training' | 'Guides' | 'Payouts';
+const tabs: Tab[] = ['Overview', 'Referrals', 'Training', 'Guides', 'Payouts'];
 
 function inputValue(form: FormData, name: string) {
   return String(form.get(name) ?? '').trim();
@@ -34,19 +37,22 @@ function applicationFrom(form: FormData) {
   const phone = rawPhone.replace(/^\+91(?=\d{10}$)/, '');
   if (name.length < 2) throw new Error('Enter your full name.');
   if (!/^[6-9]\d{9}$/.test(phone)) throw new Error('Enter a 10-digit Indian mobile number.');
-  return { name, phone };
+  return { name, phone, referralCode: optionalSalesPartnerCode(form.get('referralCode'), 'referral') };
 }
 
-function ProfileFields() {
+type ReferralField = { referralCode: string; setReferralCode: (code: string) => void };
+
+function ProfileFields({ referralCode, setReferralCode }: ReferralField) {
   return <>
     <div className="field"><label htmlFor="sales-name">Full name</label><input id="sales-name" name="name" className="input" minLength={2} maxLength={120} autoComplete="name" required /></div>
     <div className="field"><label htmlFor="sales-phone">Mobile number</label><input id="sales-phone" name="phone" className="input" type="tel" inputMode="tel" autoComplete="tel-national" maxLength={18} required /></div>
+    <SalesPartnerCodeField field="referralCode" value={referralCode} onChange={setReferralCode} />
   </>;
 }
 
-type AccessProps = { onNotice: (notice: string) => void; setSignupRunning: (running: boolean) => void };
+type AccessProps = ReferralField & { onNotice: (notice: string) => void; setSignupRunning: (running: boolean) => void };
 
-function AccessForm({ onNotice, setSignupRunning }: AccessProps) {
+function AccessForm({ onNotice, setSignupRunning, referralCode, setReferralCode }: AccessProps) {
   const [mode, setMode] = useState<Mode>('signup');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -115,7 +121,7 @@ function AccessForm({ onNotice, setSignupRunning }: AccessProps) {
     {mode === 'signup' && <p className={styles.muted}>Use an email separate from any BSP POS Owner or Staff account.</p>}
     <form onSubmit={event => void enter(event)} aria-busy={busy}>
       <fieldset className={styles.fieldset} disabled={busy}>
-        {mode === 'signup' && <ProfileFields />}
+        {mode === 'signup' && <ProfileFields referralCode={referralCode} setReferralCode={setReferralCode} />}
         <div className="field"><label htmlFor="sales-email">Email address</label><input id="sales-email" className="input" name="email" type="email" autoComplete="username" required /></div>
         <div className="field"><label htmlFor="sales-password">{mode === 'signup' ? 'Create password' : 'Password'}</label><PasswordInput key={mode} id="sales-password" name="password" minLength={mode === 'signup' ? 8 : undefined} autoComplete={mode === 'signup' ? 'new-password' : 'current-password'} required /></div>
         {error && <p role="alert" className="form-error">{error}</p>}
@@ -141,10 +147,11 @@ function PublicHome(props: AccessProps) {
   </main>;
 }
 
-function Overview({ data }: { data: SalesDashboard }) {
+function Overview({ data, openReferrals }: { data: SalesDashboard; openReferrals: () => void }) {
   const { summary, installations } = data;
   return <section className={styles.section} aria-labelledby="installation-title">
     <div className={styles.sectionHead}><h2 id="installation-title">Verified installations</h2><p>Commission appears here after Brandspire verifies and credits a shop installation.</p></div>
+    <button type="button" className="btn" onClick={openReferrals}>View installer code and referral rewards</button>
     <dl className={styles.metrics}>
       <div><dt>Installations</dt><dd>{summary.installations}</dd></div>
       <div><dt>Total earned</dt><dd>{rupees(summary.earnedPaise)}</dd></div>
@@ -160,7 +167,7 @@ function Overview({ data }: { data: SalesDashboard }) {
   </section>;
 }
 
-function PartnerWorkspace({ user, signupRunning }: { user: User; signupRunning: boolean }) {
+function PartnerWorkspace({ user, signupRunning, referralCode, setReferralCode }: ReferralField & { user: User; signupRunning: boolean }) {
   const [verified, setVerified] = useState(user.emailVerified);
   const [partner, setPartner] = useState<Partner | null | undefined>(undefined);
   const [data, setData] = useState<SalesDashboard | null>(null);
@@ -255,7 +262,8 @@ function PartnerWorkspace({ user, signupRunning }: { user: User; signupRunning: 
       {tabs.map(label => <button type="button" key={label} aria-pressed={tab === label} onClick={() => setTab(label)}>{label}</button>)}
     </nav>
     {error && <p className="form-error" role="alert">{error}</p>}
-    {tab === 'Overview' && <Overview data={data} />}
+    {tab === 'Overview' && <Overview data={data} openReferrals={() => setTab('Referrals')} />}
+    {tab === 'Referrals' && <PartnerReferrals data={data} />}
     {tab === 'Training' && <PartnerTraining />}
     {tab === 'Guides' && <PartnerGuides />}
     {tab === 'Payouts' && <PartnerPayout />}
@@ -273,7 +281,7 @@ function PartnerWorkspace({ user, signupRunning }: { user: User; signupRunning: 
       {!waiting && partner === null && <form onSubmit={submit}>
         <p className={styles.muted}>Complete these details to request access. Use an account dedicated to the sales portal.</p>
         <fieldset className={styles.fieldset} disabled={busy}>
-          <ProfileFields />
+          <ProfileFields referralCode={referralCode} setReferralCode={setReferralCode} />
           <button type="submit" className="btn btn-primary">{busy ? 'Submitting…' : 'Submit application'}</button>
         </fieldset>
       </form>}
@@ -293,6 +301,7 @@ function PartnerWorkspace({ user, signupRunning }: { user: User; signupRunning: 
 export default function SalesPortal() {
   const [user, setUser] = useState<User | null>(null);
   const [signupRunning, setSignupRunning] = useState(false);
+  const [referralCode, setReferralCode] = useState('');
   const [notice, setNotice] = useState('');
   const [logoutError, setLogoutError] = useState('');
 
@@ -307,6 +316,7 @@ export default function SalesPortal() {
     try {
       await signOut(getFirebaseAuth());
       setNotice('');
+      setReferralCode('');
     } catch { setLogoutError('Could not sign out. Please try again.'); }
   }
 
@@ -317,6 +327,7 @@ export default function SalesPortal() {
     </header>
     {notice && <p role="status" className={styles.notice}>{notice}</p>}
     {logoutError && <p role="alert" className={`form-error ${styles.notice}`}>{logoutError}</p>}
-    {user ? <PartnerWorkspace key={user.uid} user={user} signupRunning={signupRunning} /> : <PublicHome onNotice={setNotice} setSignupRunning={setSignupRunning} />}
+    {user ? <PartnerWorkspace key={user.uid} user={user} signupRunning={signupRunning} referralCode={referralCode} setReferralCode={setReferralCode} />
+      : <PublicHome onNotice={setNotice} setSignupRunning={setSignupRunning} referralCode={referralCode} setReferralCode={setReferralCode} />}
   </div>;
 }

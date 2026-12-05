@@ -9,12 +9,25 @@ export type Partner = {
   status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'SUSPENDED';
   note: string | null;
   createdAt: string;
+  partnerCode: string | null;
+};
+
+export type ReferralReward = {
+  id: string;
+  amountPaise: number;
+  referredPartnerName: string;
+  createdAt: string;
+  paidAt: string | null;
 };
 
 export type SalesDashboard = {
   partner: Partner;
-  summary: { installations: number; earnedPaise: number; paidPaise: number; balancePaise: number };
+  summary: {
+    installations: number; earnedPaise: number; paidPaise: number; balancePaise: number;
+    referralEarnedPaise: number; referralPaidPaise: number;
+  };
   installations: Array<{ id: string; businessName: string; commissionPaise: number; reference: string; installedAt: string; paidAt: string | null }>;
+  referralRewards: ReferralReward[];
 };
 
 export type PayoutDestination =

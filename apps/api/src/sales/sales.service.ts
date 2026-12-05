@@ -9,10 +9,14 @@ import { FirebaseAdminService } from '../common/firebase-admin.service';
 import type { FirebaseRequest } from '../common/firebase-auth.guard';
 import { getRuntimeConfig } from '../config/runtime-config';
 import { TursoService } from '../database/turso.service';
+import { createPartnerCode, dedicatedSalesAccount, findApprovedPartnerCode, optionalPartnerCode } from './sales-partner-code';
+
+const referralRewardPaise = 10_000;
 
 const applicationSchema = z.object({
   name: z.string().trim().min(2).max(120),
-  phone: z.string().trim().regex(/^[6-9]\d{9}$/, 'Enter a 10-digit Indian mobile number.')
+  phone: z.string().trim().regex(/^[6-9]\d{9}$/, 'Enter a 10-digit Indian mobile number.'),
+  referralCode: optionalPartnerCode('Enter the referral code in the format shown.')
 }).strict();
 
 const reviewSchema = z.object({
@@ -24,7 +28,8 @@ const installationSchema = z.object({
   partnerId: z.string().uuid(),
   organizationId: z.string().min(1).max(120),
   commissionPaise: z.number().int().positive().max(100_000_000),
-  reference: z.string().trim().min(3).max(240)
+  reference: z.string().trim().min(3).max(240),
+  installerOverrideReason: z.string().trim().min(10).max(240).optional()
 }).strict();
 
 type PartnerStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'SUSPENDED';
@@ -36,6 +41,7 @@ export type Partner = {
   status: PartnerStatus;
   note: string | null;
   createdAt: string;
+  partnerCode: string | null;
 };
 
 const reviewTransitions: Record<PartnerStatus, PartnerStatus[]> = {
@@ -44,10 +50,6 @@ const reviewTransitions: Record<PartnerStatus, PartnerStatus[]> = {
   REJECTED: ['APPROVED'],
   SUSPENDED: ['APPROVED']
 };
-
-const dedicatedAccount = `NOT EXISTS (SELECT 1 FROM organization_members m WHERE m.user_id = p.user_id)
-  AND NOT EXISTS (SELECT 1 FROM platform_admins x WHERE x.user_id = p.user_id)
-  AND NOT EXISTS (SELECT 1 FROM owner_applications a WHERE a.auth_user_id = p.user_id)`;
 
 const trainingComplete = `NOT EXISTS (
   SELECT 1 FROM sales_training t
@@ -59,6 +61,11 @@ const trainingComplete = `NOT EXISTS (
 const installationSummary = `COUNT(i.id) AS installations,
   COALESCE(SUM(i.commission_paise), 0) AS earned_paise,
   COALESCE(SUM(CASE WHEN i.paid_at IS NOT NULL THEN i.commission_paise ELSE 0 END), 0) AS paid_paise`;
+
+const referralSummary = `(SELECT COALESCE(SUM(r.amount_paise), 0)
+    FROM sales_referral_rewards r WHERE r.referrer_partner_id = p.id) AS referral_earned_paise,
+  (SELECT COALESCE(SUM(r.amount_paise), 0)
+    FROM sales_referral_rewards r WHERE r.referrer_partner_id = p.id AND r.paid_at IS NOT NULL) AS referral_paid_paise`;
 
 const installationRows = `SELECT i.*, p.name AS partner_name, o.name AS business_name,
     COALESCE(a.owner_name, u.display_name) AS owner_name,
@@ -74,6 +81,8 @@ const organizationRows = `WITH businesses AS (
     COALESCE(a.owner_name, u.display_name) AS owner_name,
     COALESCE(a.email, u.email) AS owner_email, COALESCE(a.phone, o.phone) AS owner_phone,
     i.id AS installation_id, i.partner_id, p.name AS partner_name,
+    a.installation_partner_id AS installer_partner_id,
+    installer.name AS installer_partner_name, installer.partner_code AS installer_code,
     (o.status = 'ACTIVE' AND u.disabled = 0 AND a.status = 'APPROVED' AND EXISTS (
       SELECT 1 FROM organization_members m WHERE m.organization_id = o.id
         AND m.user_id = o.owner_user_id AND m.role = 'OWNER' AND m.active = 1
@@ -96,19 +105,24 @@ const organizationRows = `WITH businesses AS (
   LEFT JOIN owner_applications a ON a.auth_user_id = o.owner_user_id
   LEFT JOIN sales_installations i ON i.organization_id = o.id
   LEFT JOIN sales_partners p ON p.id = i.partner_id
+  LEFT JOIN sales_partners installer ON installer.id = a.installation_partner_id
 )`;
 
 function partnerFromRow(row: Row): Partner {
   return {
     id: String(row.id), name: String(row.name), email: String(row.email), phone: String(row.phone),
-    status: row.status as PartnerStatus, note: row.note == null ? null : String(row.note), createdAt: String(row.created_at)
+    status: row.status as PartnerStatus, note: row.note == null ? null : String(row.note), createdAt: String(row.created_at),
+    partnerCode: row.partner_code == null ? null : String(row.partner_code)
   };
 }
 
 function summaryFromRow(row: Row) {
-  const earnedPaise = Number(row.earned_paise);
-  const paidPaise = Number(row.paid_paise);
-  return { installations: Number(row.installations), earnedPaise, paidPaise, balancePaise: earnedPaise - paidPaise };
+  const referralEarnedPaise = Number(row.referral_earned_paise);
+  const referralPaidPaise = Number(row.referral_paid_paise);
+  const earnedPaise = Number(row.earned_paise) + referralEarnedPaise;
+  const paidPaise = Number(row.paid_paise) + referralPaidPaise;
+  return { installations: Number(row.installations), earnedPaise, paidPaise, balancePaise: earnedPaise - paidPaise,
+    referralEarnedPaise, referralPaidPaise };
 }
 
 function installationFromRow(row: Row) {
@@ -127,7 +141,8 @@ function adminInstallationFromRow(row: Row) {
     ...installationFromRow(row),
     ownerName: row.owner_name == null ? null : String(row.owner_name),
     ownerEmail: String(row.owner_email),
-    ownerPhone: row.owner_phone == null ? null : String(row.owner_phone)
+    ownerPhone: row.owner_phone == null ? null : String(row.owner_phone),
+    installerOverrideReason: row.installer_override_reason == null ? null : String(row.installer_override_reason)
   };
 }
 
@@ -161,10 +176,31 @@ export class SalesService {
         args: [userId, email]
       });
       if (!account.rows.length) throw new ConflictException('Use a separate account to apply as a sales partner.');
-      const { name, phone } = parsed.data;
+      const { name, phone, referralCode } = parsed.data;
+      const found = await tx.execute({
+        sql: `SELECT p.*, referrer.partner_code AS saved_referral_code FROM sales_partners p
+              LEFT JOIN sales_partners referrer ON referrer.id = p.referred_by_partner_id WHERE p.user_id = ?`,
+        args: [userId]
+      });
+      const existing = found.rows[0];
+      if (existing) {
+        if (referralCode && referralCode !== existing.saved_referral_code) {
+          throw new ConflictException('The referral code cannot be changed after the application is submitted.');
+        }
+        return partnerFromRow(existing);
+      }
+      let referrerId: string | null = null;
+      if (referralCode) {
+        const referrer = await findApprovedPartnerCode(tx, referralCode);
+        if (!referrer || referrer.user_id === userId || referrer.phone === phone) {
+          throw new BadRequestException('That referral code is unavailable. Check it with the Sales Partner who invited you or leave it blank.');
+        }
+        referrerId = String(referrer.id);
+      }
       await tx.execute({
-        sql: 'INSERT INTO sales_partners(id, user_id, name, email, phone) VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id) DO NOTHING',
-        args: [randomUUID(), userId, name, email, phone]
+        sql: `INSERT INTO sales_partners(id, user_id, name, email, phone, partner_code, referred_by_partner_id)
+              VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        args: [randomUUID(), userId, name, email, phone, createPartnerCode(), referrerId]
       });
       const result = await tx.execute({ sql: 'SELECT * FROM sales_partners WHERE user_id = ?', args: [userId] });
       return partnerFromRow(result.rows[0]);
@@ -177,7 +213,7 @@ export class SalesService {
     const result = await this.database.execute(
       `SELECT p.* FROM sales_partners p JOIN user_profiles u ON u.firebase_uid = p.user_id
        WHERE p.user_id = ? AND p.email = ? COLLATE NOCASE AND u.email = p.email AND u.disabled = 0
-         AND ${dedicatedAccount}`, [userId, email]
+         AND ${dedicatedSalesAccount}`, [userId, email]
     );
     return result.rows[0] ? partnerFromRow(result.rows[0]) : null;
   }
@@ -191,24 +227,36 @@ export class SalesService {
 
   async dashboard(request: FirebaseRequest) {
     const partner = await this.assertApproved(request);
-    const [totals, history] = await Promise.all([
-      this.database.execute(`SELECT ${installationSummary} FROM sales_installations i WHERE i.partner_id = ?`, [partner.id]),
-      this.database.execute(`${installationRows} WHERE i.partner_id = ? ORDER BY i.created_at DESC, i.id LIMIT 100`, [partner.id])
+    const [totals, history, referralRewards] = await Promise.all([
+      this.database.execute(`SELECT ${installationSummary}, ${referralSummary}
+        FROM sales_partners p LEFT JOIN sales_installations i ON i.partner_id = p.id WHERE p.id = ?`, [partner.id]),
+      this.database.execute(`${installationRows} WHERE i.partner_id = ? ORDER BY i.created_at DESC, i.id LIMIT 100`, [partner.id]),
+      this.listReferralRewards(partner.id)
     ]);
-    return { partner, summary: summaryFromRow(totals.rows[0]), installations: history.rows.map(installationFromRow) };
+    return { partner, summary: summaryFromRow(totals.rows[0]), installations: history.rows.map(installationFromRow), referralRewards };
+  }
+
+  async listReferralRewards(partnerId: string) {
+    const result = await this.database.execute(
+      `SELECT r.id, r.amount_paise AS amountPaise, p.name AS referredPartnerName, r.created_at AS createdAt, r.paid_at AS paidAt
+       FROM sales_referral_rewards r JOIN sales_partners p ON p.id = r.referred_partner_id
+       WHERE r.referrer_partner_id = ? ORDER BY (r.paid_at IS NOT NULL), r.created_at DESC, r.id`, [partnerId]
+    );
+    return result.rows;
   }
 
   async listPartners(search?: string) {
     const pattern = searchPattern(search);
     const result = await this.database.execute(
-      `SELECT p.*, ${installationSummary}, ${trainingComplete} AS training_complete
+      `SELECT p.*, ${installationSummary}, ${referralSummary}, ${trainingComplete} AS training_complete
        FROM sales_partners p LEFT JOIN sales_installations i ON i.partner_id = p.id
        WHERE p.name LIKE ? ESCAPE '\\' OR p.email LIKE ? ESCAPE '\\' OR p.phone LIKE ? ESCAPE '\\'
        GROUP BY p.id ORDER BY (p.status = 'PENDING') DESC, p.created_at DESC, p.id`,
       [pattern, pattern, pattern]
     );
     return result.rows.map((row) => ({
-      ...partnerFromRow(row), ...summaryFromRow(row), trainingComplete: Boolean(row.training_complete)
+      ...partnerFromRow(row), ...summaryFromRow(row), trainingComplete: Boolean(row.training_complete),
+      referredByPartnerId: row.referred_by_partner_id == null ? null : String(row.referred_by_partner_id)
     }));
   }
 
@@ -234,7 +282,7 @@ export class SalesService {
         sql: `UPDATE sales_partners AS p SET status = ?, note = ?, reviewed_by = ?,
                 reviewed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
               WHERE p.id = ? AND p.status = ? AND (? <> 'APPROVED' OR (
-                ${dedicatedAccount} AND EXISTS (SELECT 1 FROM user_profiles u
+                ${dedicatedSalesAccount} AND EXISTS (SELECT 1 FROM user_profiles u
                  WHERE u.firebase_uid = p.user_id AND u.email = p.email AND u.disabled = 0)
               )) RETURNING *`,
         args: [status, note || null, adminUserId, partnerId, current.status, status]
@@ -268,7 +316,10 @@ export class SalesService {
         alreadyAttributed: reason === 'ALREADY_ATTRIBUTED', eligible: reason === 'PAID' || reason === 'LEGACY_REVIEW',
         eligibility: reason, status: String(row.organization_status),
         partnerId: row.partner_id == null ? null : String(row.partner_id),
-        partnerName: row.partner_name == null ? null : String(row.partner_name)
+        partnerName: row.partner_name == null ? null : String(row.partner_name),
+        installerPartnerId: row.installer_partner_id == null ? null : String(row.installer_partner_id),
+        installerPartnerName: row.installer_partner_name == null ? null : String(row.installer_partner_name),
+        installerCode: row.installer_code == null ? null : String(row.installer_code)
       };
     });
   }
@@ -288,20 +339,21 @@ export class SalesService {
   async addInstallation(adminUserId: string, input: unknown) {
     const parsed = installationSchema.safeParse(input);
     if (!parsed.success) throw new BadRequestException(parsed.error.issues[0]?.message ?? 'Check the installation details.');
-    const { partnerId, organizationId, commissionPaise, reference } = parsed.data;
+    const { partnerId, organizationId, commissionPaise, reference, installerOverrideReason } = parsed.data;
     return this.database.transaction(async (tx) => {
       const existing = await tx.execute({ sql: `${installationRows} WHERE i.organization_id = ?`, args: [organizationId] });
       const prior = existing.rows[0];
       if (prior) {
-        if (prior.partner_id === partnerId && Number(prior.commission_paise) === commissionPaise && prior.reference === reference) {
+        if (prior.partner_id === partnerId && Number(prior.commission_paise) === commissionPaise && prior.reference === reference &&
+            (prior.installer_override_reason ?? null) === (installerOverrideReason ?? null)) {
           return adminInstallationFromRow(prior);
         }
         throw new ConflictException('This business already has a verified installation.');
       }
       const candidate = await tx.execute({
-        sql: `SELECT p.id, ${trainingComplete} AS training_complete
+        sql: `SELECT p.id, p.referred_by_partner_id, ${trainingComplete} AS training_complete
           FROM sales_partners p JOIN user_profiles u ON u.firebase_uid = p.user_id
-          WHERE p.id = ? AND p.status = 'APPROVED' AND u.email = p.email AND u.disabled = 0 AND ${dedicatedAccount}`,
+          WHERE p.id = ? AND p.status = 'APPROVED' AND u.email = p.email AND u.disabled = 0 AND ${dedicatedSalesAccount}`,
         args: [partnerId]
       });
       const partner = candidate.rows[0];
@@ -313,20 +365,49 @@ export class SalesService {
       });
       const organization = organizations.rows[0];
       if (!organization) throw new NotFoundException('Business not found.');
+      const claimedInstaller = organization.installer_partner_id;
+      const isInstallerOverride = Boolean(claimedInstaller && claimedInstaller !== partnerId);
+      if (isInstallerOverride && !installerOverrideReason) {
+        throw new ConflictException('The owner signed up with a different installer code. Enter a reason to credit another partner.');
+      }
+      if (!isInstallerOverride && installerOverrideReason) {
+        throw new BadRequestException('An installer correction reason is only needed when the signup code points to another partner.');
+      }
       const evidence = eligibility(organization);
       if (evidence !== 'PAID' && evidence !== 'LEGACY_REVIEW') {
         throw new BadRequestException('The business must have an active, approved owner and a verified installation payment.');
       }
       const id = randomUUID();
       await tx.execute({
-        sql: `INSERT INTO sales_installations(id, partner_id, organization_id, commission_paise, reference, checkout_id, created_by)
-              VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        args: [id, partnerId, organizationId, commissionPaise, reference, organization.checkout_id, adminUserId]
+        sql: `INSERT INTO sales_installations(id, partner_id, organization_id, commission_paise, reference,
+                                            checkout_id, created_by, installer_override_reason)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        args: [id, partnerId, organizationId, commissionPaise, reference, organization.checkout_id, adminUserId, installerOverrideReason ?? null]
       });
+      if (partner.referred_by_partner_id && evidence === 'PAID') {
+        const rewardId = randomUUID();
+        const reward = await tx.execute({
+          sql: `INSERT INTO sales_referral_rewards(id, referrer_partner_id, referred_partner_id, installation_id, amount_paise)
+                SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (
+                  SELECT 1 FROM sales_installations i WHERE i.partner_id = ? AND i.checkout_id IS NOT NULL AND i.id <> ?
+                ) ON CONFLICT(referred_partner_id) DO NOTHING`,
+          args: [rewardId, partner.referred_by_partner_id, partnerId, id, referralRewardPaise, partnerId, id]
+        });
+        if (reward.rowsAffected === 1) await tx.execute({
+          sql: `INSERT INTO audit_logs(id, actor_user_id, actor_role, action, entity_type, entity_id, summary)
+                VALUES (?, ?, 'ADMIN', 'SALES_REFERRAL_REWARDED', 'sales_referral_reward', ?, ?)`,
+          args: [randomUUID(), adminUserId, rewardId, JSON.stringify({
+            referredPartnerId: partnerId, referrerPartnerId: partner.referred_by_partner_id, installationId: id, amountPaise: referralRewardPaise
+          })]
+        });
+      }
       await tx.execute({
         sql: `INSERT INTO audit_logs(id, organization_id, actor_user_id, actor_role, action, entity_type, entity_id, summary)
               VALUES (?, ?, ?, 'ADMIN', 'SALES_INSTALLATION_VERIFIED', 'SALES_INSTALLATION', ?, ?)`,
-        args: [randomUUID(), organizationId, adminUserId, id, JSON.stringify({ partnerId, commissionPaise, evidence })]
+        args: [randomUUID(), organizationId, adminUserId, id, JSON.stringify({
+          partnerId, commissionPaise, evidence,
+          ...(isInstallerOverride ? { claimedInstallerPartnerId: claimedInstaller, installerOverrideReason } : {})
+        })]
       });
       const created = await tx.execute({ sql: `${installationRows} WHERE i.id = ?`, args: [id] });
       return adminInstallationFromRow(created.rows[0]);
