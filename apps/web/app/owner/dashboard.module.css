@@ -1,0 +1,77 @@
+.referralBanner {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+  margin-block: 16px;
+  padding: 14px clamp(12px, 2vw, 18px);
+  border: 1px solid #244987;
+  border-radius: 16px;
+  background: linear-gradient(115deg, #122644, #1c3d82);
+  color: #fff;
+  text-decoration: none;
+}
+
+.referralBanner:hover {
+  background: linear-gradient(115deg, #19335c, #234b9c);
+}
+
+.referralBanner:focus-visible {
+  outline: 3px solid #2458c4;
+  outline-offset: 3px;
+}
+
+.referralGift {
+  display: grid;
+  place-items: center;
+  inline-size: 44px;
+  block-size: 44px;
+  border-radius: 12px;
+  background: #fff;
+  color: #122644;
+  font-size: 21px;
+}
+
+.referralText {
+  display: grid;
+  gap: 3px;
+}
+
+.referralText strong {
+  color: #fff;
+  font-size: clamp(1rem, 1.8vw, 1.18rem);
+  font-weight: 800;
+  line-height: 1.25;
+}
+
+.referralText > span {
+  color: #e4edff;
+  font-size: .86rem;
+  line-height: 1.45;
+}
+
+.referralAction {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  background: #fff;
+  color: #153875;
+  font-size: .86rem;
+  font-weight: 750;
+  line-height: 1.35;
+}
+
+@media (max-width: 740px) {
+  .referralBanner {
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: start;
+    gap: 9px 12px;
+  }
+
+  .referralAction {
+    grid-column: 2;
+    justify-self: start;
+  }
+}

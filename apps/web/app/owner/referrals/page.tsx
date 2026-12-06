@@ -1,7 +1,7 @@
 'use client';
 
 import { useRouter } from 'next/navigation';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import OwnerShell from '@/components/pos/OwnerShell';
 import WorkspaceLoader from '@/components/pos/WorkspaceLoader';
 import { ApiRequestError, authenticatedApiRequest } from '@/lib/firebase';
@@ -34,6 +34,10 @@ export default function OwnerReferralsPage() {
   const [error, setError] = useState('');
   const [copyStatus, setCopyStatus] = useState('');
   const [reload, setReload] = useState(0);
+  const shareSection = useRef<HTMLDivElement>(null);
+  const signupLinkField = useRef<HTMLInputElement>(null);
+  const referralCodeField = useRef<HTMLInputElement>(null);
+  const hasOrganization = org !== null;
   const u = (en: string, hi: string, hinglish: string) => uiText(org?.preferredLanguage ?? 'en', en, hi, hinglish);
 
   useEffect(() => {
@@ -69,6 +73,12 @@ export default function OwnerReferralsPage() {
     return () => { active = false; };
   }, [router, reload]);
 
+  useEffect(() => {
+    if (hasOrganization && window.location.hash === '#share-referral') {
+      shareSection.current?.scrollIntoView({ block: 'start' });
+    }
+  }, [hasOrganization]);
+
   const retry = () => setReload(value => value + 1);
   const retryLabel = u('Try again', 'दोबारा कोशिश करें', 'Dobara try karo');
   if (!org) {
@@ -95,47 +105,90 @@ export default function OwnerReferralsPage() {
         ? u('Signup link copied.', 'साइनअप लिंक कॉपी हो गया।', 'Signup link copy ho gaya.')
         : u('Referral code copied.', 'रेफ़रल कोड कॉपी हो गया।', 'Referral code copy ho gaya.'));
     } catch {
-      setCopyStatus(u('Select and copy the text above.', 'ऊपर दिया टेक्स्ट चुनकर कॉपी करें।', 'Upar ka text select karke copy karo.'));
+      const field = kind === 'link' ? signupLinkField.current : referralCodeField.current;
+      field?.focus();
+      field?.select();
+      setCopyStatus(u('Copy the selected text to share it.', 'शेयर करने के लिए चुना हुआ टेक्स्ट कॉपी करें।', 'Share karne ke liye selected text copy karo.'));
     }
+  }
+
+  async function shareSignupLink() {
+    if (!signupUrl) return;
+    setCopyStatus('');
+    const invite = {
+      title: 'Brandspire POS',
+      text: u(
+        'Use my referral link to sign up your shop for Brandspire POS.',
+        'मेरे रेफ़रल लिंक से अपनी दुकान को Brandspire POS पर रजिस्टर करें।',
+        'Mere referral link se apni dukaan Brandspire POS par register karo.'
+      ),
+      url: signupUrl
+    };
+    if (typeof navigator.share === 'function' && (!navigator.canShare || navigator.canShare(invite))) {
+      try {
+        await navigator.share(invite);
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+      }
+    }
+    await copy(signupUrl, 'link');
   }
 
   return <OwnerShell businessName={org.organizationName} language={org.preferredLanguage}>
     <div className="content-head pos-page-head">
-      <div><h1>{u('Referrals', 'रेफ़रल', 'Referrals')}</h1><p>{u(
-        'Earn one free month for each new shop you refer after Brandspire verifies its completed installation and payment.',
-        'आपके रेफ़रल से जुड़ी हर नई दुकान का इंस्टॉलेशन और भुगतान सत्यापित होने पर आपको एक महीना मुफ़्त मिलेगा।',
-        'Aapke referral se judi har nayi dukaan ka installation aur payment verify hone par aapko ek mahina free milega.'
-      )}</p></div>
+      <div><h1>{u('Referrals', 'रेफ़रल', 'Referrals')}</h1></div>
       <button type="button" className="btn btn-secondary" disabled={loading} onClick={retry}>
         {u('Refresh', 'रीफ़्रेश करें', 'Refresh karo')}
       </button>
     </div>
-    {error && <div className="form-error" role="alert"><p>{error}</p><button type="button" className="btn" onClick={retry}>{retryLabel}</button></div>}
-    {loading && !referrals && <p role="status">{u('Loading referrals…', 'रेफ़रल लोड हो रहे हैं…', 'Referrals load ho rahe hain…')}</p>}
-    {referrals && <>
-      <section className="card pos-panel">
+    <section className={styles.reward} aria-labelledby="referral-reward">
+      <span className={styles.rewardIcon} aria-hidden="true">🎁</span>
+      <div>
+        <h2 id="referral-reward">{u(
+          'Get 1 month of your subscription free',
+          'अपने सब्सक्रिप्शन का 1 महीना मुफ़्त पाएं',
+          'Apna 1 mahine ka subscription free pao'
+        )}</h2>
+        <p>{u(
+          'Earn a free month for each shop you refer once Brandspire verifies its completed installation and payment.',
+          'आपके रेफ़रल से जुड़ी हर दुकान का इंस्टॉलेशन पूरा होने और भुगतान की पुष्टि के बाद आपको 1 महीना मुफ़्त मिलेगा।',
+          'Aapke referral se judi har dukaan ka installation poora hone aur payment verify hone par aapko 1 mahina free milega.'
+        )}</p>
+      </div>
+    </section>
+    <div id="share-referral" ref={shareSection} className={styles.shareTarget}>
+      {error && <div className="form-error" role="alert"><p>{error}</p><button type="button" className="btn" onClick={retry}>{retryLabel}</button></div>}
+      {loading && !referrals && <p role="status">{u('Loading referrals…', 'रेफ़रल लोड हो रहे हैं…', 'Referrals load ho rahe hain…')}</p>}
+      {referrals && <section className="card pos-panel">
         <div className="panel-head"><h2>{u('Invite a shop owner', 'दुकान के मालिक को बुलाएँ', 'Dukaan ke owner ko invite karo')}</h2></div>
         {code ? <>
           <div className={styles.shareFields}>
             <div className="field">
               <label htmlFor="invite-code">{u('Your referral code', 'आपका रेफ़रल कोड', 'Aapka referral code')}</label>
-              <input className="input" id="invite-code" value={code} readOnly />
+              <input className="input" id="invite-code" ref={referralCodeField} value={code} readOnly />
             </div>
             <button type="button" className="btn btn-secondary" onClick={() => void copy(code, 'code')}>
               {u('Copy code', 'कोड कॉपी करें', 'Code copy karo')}
             </button>
             <div className="field">
               <label htmlFor="invite-link">{u('Owner signup link', 'मालिक का साइनअप लिंक', 'Owner signup link')}</label>
-              <input className="input" id="invite-link" value={signupUrl} readOnly />
+              <input className="input" id="invite-link" ref={signupLinkField} value={signupUrl} readOnly />
             </div>
-            <button type="button" className="btn btn-primary" onClick={() => void copy(signupUrl, 'link')}>
-              {u('Copy link', 'लिंक कॉपी करें', 'Link copy karo')}
-            </button>
+            <div className={styles.linkActions}>
+              <button type="button" className="btn btn-primary" onClick={() => void shareSignupLink()}>
+                {u('Share link', 'लिंक शेयर करें', 'Link share karo')}
+              </button>
+              <button type="button" className="btn btn-secondary" onClick={() => void copy(signupUrl, 'link')}>
+                {u('Copy link', 'लिंक कॉपी करें', 'Link copy karo')}
+              </button>
+            </div>
           </div>
           {copyStatus && <p className="muted" role="status">{copyStatus}</p>}
         </> : <p className="muted">{u('Sharing is currently unavailable for this workspace.', 'इस वर्कस्पेस में अभी लिंक शेयर नहीं कर सकते।', 'Is workspace me abhi link share karna available nahi hai.')}</p>}
-      </section>
-      <section className="card pos-panel top-gap">
+      </section>}
+    </div>
+    {referrals && <section className="card pos-panel top-gap">
         <div className="panel-head"><h2>{u('Referral history', 'रेफ़रल का रिकॉर्ड', 'Referral history')}</h2></div>
         <dl className={styles.totals}>
           <div><dt>{u('Signups', 'साइनअप', 'Signups')}</dt><dd>{referrals.summary.invitedCount}</dd></div>
@@ -155,7 +208,6 @@ export default function OwnerReferralsPage() {
               </div>}
             </li>
           )}</ul>}
-      </section>
-    </>}
+    </section>}
   </OwnerShell>;
 }

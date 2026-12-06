@@ -1,8 +1,56 @@
+.reward {
+  display: flex;
+  align-items: center;
+  gap: clamp(12px, 2vw, 20px);
+  padding: clamp(16px, 3vw, 24px);
+  margin-bottom: 16px;
+  background: #eaf1ff;
+  border: 1px solid #cad9f8;
+  border-radius: 18px;
+  color: #142b59;
+}
+
+.rewardIcon {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  background: #fff;
+  font-size: 1.5rem;
+}
+
+.reward h2 {
+  margin: 0;
+  font-size: clamp(1.15rem, 2.8vw, 1.65rem);
+  font-weight: 800;
+  line-height: 1.25;
+}
+
+.reward p {
+  margin: 6px 0 0;
+  color: #374b71;
+  line-height: 1.5;
+}
+
+.shareTarget {
+  scroll-margin-top: 1rem;
+}
+
 .shareFields {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: end;
   gap: 12px;
+}
+
+.shareFields > div { min-width: 0; }
+
+.linkActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .totals {
@@ -35,6 +83,8 @@
   margin: 0;
 }
 
-@media (max-width: 520px) {
+@media (max-width: 680px) {
   .shareFields { grid-template-columns: minmax(0, 1fr); }
+  .shareFields > button { justify-self: start; }
+  .reward { align-items: flex-start; }
 }

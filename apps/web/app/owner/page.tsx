@@ -12,6 +12,7 @@ import { localizedStatus, posText } from '@/lib/pos-i18n';
 import { getOwnerDashboard } from '@/lib/pos-api';
 import { uiText } from '@/lib/pos-language';
 import { withRequestDeadline } from '@/lib/request-deadline';
+import styles from './dashboard.module.css';
 
 type DashboardData = {
   todaySales: number;
@@ -77,6 +78,19 @@ export default function OwnerDashboard() {
         <p>{text('Sales summary could not load. You can still use the workspace.', 'बिक्री का सारांश लोड नहीं हुआ। आप वर्कस्पेस उपयोग कर सकते हैं।', 'Sales summary load nahi hui. Workspace abhi bhi use kar sakte hain.')}</p>
         <button className="btn" type="button" onClick={() => { setDashboardFailed(false); setDashboardAttempt(value => value + 1); }}>{text('Retry sales summary', 'बिक्री का सारांश फिर लोड करें', 'Sales summary dobara load karein')}</button>
       </div>}
+
+      <Link className={styles.referralBanner} href="/owner/referrals#share-referral" prefetch={false}>
+        <span className={styles.referralGift} aria-hidden="true">🎁</span>
+        <span className={styles.referralText}>
+          <strong>{text('Get 1 month of your subscription free', 'सब्सक्रिप्शन का 1 महीना मुफ़्त पाएँ', 'Subscription ka 1 mahina free paayein')}</strong>
+          <span>{text(
+            'Invite a shop owner. Earn your free month once their installation and payment are verified.',
+            'किसी दुकान के मालिक को बुलाएँ। उनका इंस्टॉलेशन और भुगतान सत्यापित होने पर आपको मुफ़्त महीना मिलेगा।',
+            'Ek dukaan ke owner ko invite karein. Unka installation aur payment verify hone par aapko free mahina milega.'
+          )}</span>
+        </span>
+        <span className={styles.referralAction}>{text('Share referral link', 'रेफ़रल लिंक शेयर करें', 'Referral link share karein')} <span aria-hidden="true">→</span></span>
+      </Link>
 
       <div className="metric-grid">
         <article className="metric-card"><span>{t.todaySales}</span>{loading?<i className="skeleton-value"/>:<strong>{data ? formatINR(data.todaySales) : unavailable}</strong>}<small>{t.salesHint}</small></article>
