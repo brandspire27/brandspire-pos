@@ -223,7 +223,10 @@ try {
   assert.equal(adminRows.length, 4);
   assert.ok(adminRows.every(row => row.ownerName && row.ownerEmail && row.ownerPhone && row.partnerId));
   process.env.SALES_PAYOUT_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString('base64');
-  assert.equal((await call('/sales/payout', 'partner-a', 'PUT', { method: 'UPI', upiId: 'fixture@payments' })).status, 200);
+  assert.equal((await call('/sales/payout', 'partner-a', 'PUT', { method: 'UPI', upiId: 'fixture@payments' })).status, 400);
+  assert.equal((await call('/sales/payout', 'partner-a', 'PUT', {
+    method: 'UPI', upiId: 'fixture@payments', accountName: 'Fixture Account Holder', mobileNumber: '9876500099'
+  })).status, 200);
   const payoutView = (await call(`/admin/sales/partners/${partnerId}/payout`, 'admin')).body.data;
   assert.equal(payoutView.referralRewards[0].id, dashboard.referralRewards[0].id);
   const referralPayout = { partnerId, rewardIds: [payoutView.referralRewards[0].id], destinationVersion: payoutView.version, reference: 'TEST-REFERRAL-PAID' };

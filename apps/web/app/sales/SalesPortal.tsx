@@ -7,8 +7,10 @@ import PasswordInput from '@/components/auth/PasswordInput';
 import SalesPartnerCodeField from '@/components/auth/SalesPartnerCodeField';
 import WorkspaceLogo from '@/components/pos/WorkspaceLogo';
 import { signInErrorMessage } from '@/lib/auth-error-message';
-import { getFirebaseAuth, wakeApiForSignIn } from '@/lib/firebase';
-import { optionalSalesPartnerCode } from '@/lib/sales-partner-code';
+import { retryStartupRead } from '@/lib/api-startup';
+import { ApiRequestError, authenticatedApiRequest, getFirebaseAuth, isTransientStartupRequest, wakeApiForSignIn } from '@/lib/firebase';
+import { withRequestDeadline } from '@/lib/request-deadline';
+import { optionalSalesPartnerCode, salesInviteCode } from '@/lib/sales-partner-code';
 import PartnerGuides from './PartnerGuides';
 import PartnerPayout from './PartnerPayout';
 import PartnerReferrals from './PartnerReferrals';
@@ -167,6 +169,17 @@ function Overview({ data, openReferrals }: { data: SalesDashboard; openReferrals
   </section>;
 }
 
+function readPartnerStartup<T>(route: '/me' | '/dashboard', userId: string, signal: AbortSignal) {
+  const auth = getFirebaseAuth();
+  return retryStartupRead(async () => {
+    if (auth.currentUser?.uid !== userId) throw new ApiRequestError(401);
+    const result = await authenticatedApiRequest<{ success: true; data: T }>(`/sales${route}`, { signal });
+    if (auth.currentUser?.uid !== userId) throw new ApiRequestError(401);
+    if (result?.success !== true || !Object.hasOwn(result, 'data')) throw new ApiRequestError(503);
+    return result.data;
+  }, isTransientStartupRequest, signal);
+}
+
 function PartnerWorkspace({ user, signupRunning, referralCode, setReferralCode }: ReferralField & { user: User; signupRunning: boolean }) {
   const [verified, setVerified] = useState(user.emailVerified);
   const [partner, setPartner] = useState<Partner | null | undefined>(undefined);
@@ -176,28 +189,32 @@ function PartnerWorkspace({ user, signupRunning, referralCode, setReferralCode }
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadingSlow, setLoadingSlow] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const processing = useRef(false);
 
   useEffect(() => {
     if (signupRunning) return;
-    let active = true;
-    void (async () => {
-      try {
-        const result = await salesRequest<Partner | null>('/me');
-        if (!active) return;
-        setPartner(result);
-        if (result?.status !== 'APPROVED' || !verified) return;
-        const latest = await salesRequest<SalesDashboard>('/dashboard');
-        if (active) setData(latest);
-      } catch (reason) {
-        if (active) setError(salesError(reason, 'Could not open your partner workspace.'));
-      } finally {
-        if (active) setLoading(false);
-      }
-    })();
-    return () => { active = false; };
-  }, [verified, attempt, signupRunning]);
+    const controller = new AbortController();
+    wakeApiForSignIn();
+    setLoadingSlow(false);
+    const slowTimer = window.setTimeout(() => setLoadingSlow(true), 6_000);
+    void withRequestDeadline(async signal => {
+      const result = await readPartnerStartup<Partner | null>('/me', user.uid, signal);
+      signal.throwIfAborted();
+      setPartner(result);
+      if (result?.status !== 'APPROVED' || !verified) return;
+      const dashboard = await readPartnerStartup<SalesDashboard>('/dashboard', user.uid, signal);
+      signal.throwIfAborted();
+      setData(dashboard);
+    }, 80_000, controller.signal).catch(reason => {
+      if (!controller.signal.aborted) setError(salesError(reason, 'Could not open your partner workspace.'));
+    }).finally(() => {
+      window.clearTimeout(slowTimer);
+      if (!controller.signal.aborted) setLoading(false);
+    });
+    return () => { controller.abort(); window.clearTimeout(slowTimer); };
+  }, [user.uid, verified, attempt, signupRunning]);
 
   async function run(action: () => Promise<void>) {
     if (processing.current) return;
@@ -276,6 +293,7 @@ function PartnerWorkspace({ user, signupRunning, referralCode, setReferralCode }
     <section className={styles.accessCard} aria-busy={waiting || busy}>
       <h1>{waiting ? 'Opening your Sales Partner account…' : openFailed ? 'Could not open your account' : status?.[0] ?? 'Finish your application'}</h1>
       <p className={styles.accountEmail}>{user.email}</p>
+      {loadingSlow && loading && !signupRunning && <p className={styles.muted} role="status">Your workspace is still connecting…</p>}
       {error && <p className="form-error" role="alert">{error}</p>}
       {message && <p className={styles.success} role="status">{message}</p>}
       {!waiting && partner === null && <form onSubmit={submit}>
@@ -307,6 +325,8 @@ export default function SalesPortal() {
 
   useEffect(() => {
     wakeApiForSignIn();
+    const invite = salesInviteCode(window.location.search);
+    if (invite) setReferralCode(current => current || invite);
     try { return onAuthStateChanged(getFirebaseAuth(), setUser); }
     catch { /* The active account form shows a setup error if sign-in is attempted. */ }
   }, []);

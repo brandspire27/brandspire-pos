@@ -2,7 +2,7 @@
 
 import WorkspaceLogo from '@/components/pos/WorkspaceLogo';
 import Link from 'next/link';
-import { FormEvent, Suspense, useState } from 'react';
+import { FormEvent, Suspense, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { createUserWithEmailAndPassword, signInWithEmailAndPassword, sendEmailVerification, updateProfile } from 'firebase/auth';
 import { ApiRequestError, authenticatedApiRequest, getFirebaseAuth } from '@/lib/firebase';
@@ -12,7 +12,7 @@ import PasswordInput from '@/components/auth/PasswordInput';
 import SalesPartnerCodeField from '@/components/auth/SalesPartnerCodeField';
 import OwnerReferralCodeField, { OwnerReferralInput } from '@/components/auth/OwnerReferralCodeField';
 import { optionalOwnerReferralCode } from '@/lib/owner-referral-code';
-import { optionalSalesPartnerCode } from '@/lib/sales-partner-code';
+import { optionalSalesPartnerCode, salesInstallerCode } from '@/lib/sales-partner-code';
 
 const TERMS_VERSION = 'BRANDSPIRE_POS_TERMS_2026_08_27_V1';
 
@@ -23,8 +23,11 @@ export default function SignupPage() {
   const [phoneError, setPhoneError] = useState('');
   const [showRecovery, setShowRecovery] = useState(false);
   const [applicationSaved, setApplicationSaved] = useState(false);
+  const [installerCode, setInstallerCode] = useState('');
   const [installationPackageCode, setInstallationPackageCode] = useState<InstallationPackageCode | ''>('');
   const [installationPaymentMethod, setInstallationPaymentMethod] = useState<InstallationPaymentMethod | ''>('');
+
+  useEffect(() => setInstallerCode(salesInstallerCode(window.location.search)), []);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setLoading(true); setError(''); setPhoneError(''); setShowRecovery(false);
@@ -174,7 +177,7 @@ export default function SignupPage() {
               <h2 id="installation-heading">Choose a printer package</h2>
               <p>Select the package and payment method to complete your application. Cashfree payments are verified before approval; cash is collected at installation.</p>
             </div>
-            <SalesPartnerCodeField field="installerCode" />
+            <SalesPartnerCodeField field="installerCode" value={installerCode} onChange={setInstallerCode} />
             <div className="installation-package-grid" role="radiogroup" aria-label="Printer installation package">
               {installationPackages.map(item => (
                 <label className={`installation-package${installationPackageCode === item.code ? ' selected' : ''}`} key={item.code}>

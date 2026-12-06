@@ -30,7 +30,7 @@ export default function SalesPayoutPanel({ partner, installations, onRecorded, r
   ];
   const selected = unpaid.filter(row => selection.includes(row.key));
   const amount = selected.reduce((total, row) => total + row.amountPaise, 0);
-  const details = payout?.details;
+  const details = payout?.holderDetailsRequired ? null : payout?.details;
 
   async function revealDestination() {
     if (busyRef.current) return;
@@ -50,7 +50,7 @@ export default function SalesPayoutPanel({ partner, installations, onRecorded, r
 
   async function record(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busyRef.current || !confirmed || !payout?.version || !selected.length) return;
+    if (busyRef.current || !confirmed || !payout?.version || !details || !selected.length) return;
     const transferReference = reference.trim();
     if (!/^[A-Za-z0-9][A-Za-z0-9 /._-]{4,79}$/.test(transferReference)) {
       setNotice({ kind: 'error', message: 'Enter a valid bank or UPI transfer reference of 5 to 80 characters.' });
@@ -101,9 +101,17 @@ export default function SalesPayoutPanel({ partner, installations, onRecorded, r
           <button className="btn" type="button" disabled={busy} onClick={() => { setPayout(null); setSelection([]); setConfirmed(false); }}>Hide details</button>
         </div>
         {!payout.configured && <p role="status">Secure payout setup is pending.</p>}
-        {payout.configured && !details && <p role="status">This partner has yet to provide a payout method.</p>}
+        {payout.configured && payout.holderDetailsRequired && <div>
+          {payout.masked && <p>Saved destination: {payout.masked}</p>}
+          <p role="status">Ask the partner to add the account holder’s full name and mobile number before a new payout.</p>
+          <button type="button" className="btn" disabled={busy} onClick={() => void revealDestination()}>Refresh payout details</button>
+        </div>}
+        {payout.configured && !details && !payout.holderDetailsRequired && <p role="status">This partner has yet to provide a payout method.</p>}
+        {details && <dl className={styles.destination}>
+          <div><dt>Account holder’s full name</dt><dd>{details.accountName}</dd></div>
+          <div><dt>Account holder’s mobile number</dt><dd>+91 {details.mobileNumber}</dd></div>
+        </dl>}
         {details?.method === 'BANK' && <dl className={styles.destination}>
-          <div><dt>Account name</dt><dd>{details.accountName}</dd></div>
           <div><dt>Account number</dt><dd>{details.accountNumber}</dd></div>
           <div><dt>IFSC</dt><dd>{details.ifsc}</dd></div>
         </dl>}
@@ -138,7 +146,7 @@ export default function SalesPayoutPanel({ partner, installations, onRecorded, r
             onChange={event => { setReference(event.target.value); setConfirmed(false); }} placeholder="Bank or UPI transaction reference" /></label>
           <label className={styles.check}><input type="checkbox" checked={confirmed} disabled={busy} onChange={event => setConfirmed(event.target.checked)} /> I transferred {salesMoney(amount)} to the destination shown above.</label>
           <button type="submit" className="btn btn-primary" disabled={!confirmed || !reference.trim() || busy}>{busy ? 'Recording…' : 'Record completed payout'}</button>
-        </> : <p className="muted">View the payment destination to record this payout.</p>}
+        </> : <p className="muted">{payout?.holderDetailsRequired ? 'The partner needs to complete the account holder details before you can record a payout.' : 'View the payment destination to record this payout.'}</p>}
       </>}
     </form>
   </section>;

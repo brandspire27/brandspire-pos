@@ -1,6 +1,8 @@
 import { getApp, getApps, initializeApp } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
-import { withRequestDeadline } from './request-deadline.ts';
+import { apiBaseUrl } from './api-startup.ts';
+
+export { wakeApiForSignIn } from './api-startup.ts';
 
 const required = (name: string, value: string | undefined) => {
   const result = (value ?? '').trim();
@@ -28,25 +30,17 @@ export async function getFirebaseIdToken() {
   return auth.currentUser === user ? token : null;
 }
 
-function apiBaseUrl() {
-  return (process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001').replace(/\/$/, '');
-}
-
-let lastWake = 0;
-
-/** Start the API while the visitor enters their details. Never gate sign-in on this request. */
-export function wakeApiForSignIn() {
-  if (!navigator.onLine || Date.now() - lastWake < 60_000) return;
-  lastWake = Date.now();
-  void withRequestDeadline(signal => fetch(`${apiBaseUrl()}/api/health`, {
-    cache: 'no-store', credentials: 'omit', signal
-  })).catch(() => undefined);
-}
-
 export class ApiRequestError extends Error {
-  constructor(public readonly status: number, detail: unknown = null) {
+  readonly status: number;
+
+  constructor(status: number, detail: unknown = null) {
     super(apiErrorMessage(status, detail));
+    this.status = status;
   }
+}
+
+export function isTransientStartupRequest(error: unknown) {
+  return error instanceof TypeError || (error instanceof ApiRequestError && [408, 502, 503, 504].includes(error.status));
 }
 
 function apiErrorMessage(status: number, detail: unknown) {

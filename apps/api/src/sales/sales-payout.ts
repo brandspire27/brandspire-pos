@@ -1,4 +1,4 @@
-import { BadRequestException, Body, ConflictException, Controller, Get, Injectable, NotFoundException, Param, Post, Put, Req, ServiceUnavailableException, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Get, Header, Injectable, NotFoundException, Param, Patch, Post, Put, Req, ServiceUnavailableException, UseGuards } from '@nestjs/common';
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
 import type { Row } from '@libsql/client';
 import { z } from 'zod';
@@ -8,12 +8,43 @@ import { TursoService } from '../database/turso.service';
 import { SalesService } from './sales.service';
 
 const qrLimit = 350 * 1024;
+const savedAccountName = z.string().trim().min(2).max(100);
+const holderFields = {
+  accountName: savedAccountName.regex(/\p{L}/u),
+  mobileNumber: z.string().trim().max(24).regex(/^\+?[0-9 ()-]+$/)
+    .transform(value => value.replace(/[ ()-]/g, '').replace(/^\+?91(?=\d{10}$)/, ''))
+    .pipe(z.string().regex(/^[6-9]\d{9}$/))
+};
+const bankFields = {
+  method: z.literal('BANK'),
+  accountNumber: z.string().trim().regex(/^\d{8,24}$/),
+  ifsc: z.string().trim().toUpperCase().regex(/^[A-Z]{4}0[A-Z0-9]{6}$/)
+};
+const upiFields = {
+  method: z.literal('UPI'),
+  upiId: z.string().trim().max(100).regex(/^[A-Za-z0-9._-]{2,}@[A-Za-z0-9.-]{2,}$/)
+};
+const qrFields = {
+  method: z.literal('QR'),
+  mimeType: z.enum(['image/png', 'image/jpeg']),
+  imageBase64: z.string().min(12).max(Math.ceil(qrLimit / 3) * 4).regex(/^[A-Za-z0-9+/]+={0,2}$/)
+};
 const payoutDetails = z.discriminatedUnion('method', [
-  z.object({ method: z.literal('BANK'), accountName: z.string().trim().min(2).max(100), accountNumber: z.string().trim().regex(/^\d{8,24}$/), ifsc: z.string().trim().toUpperCase().regex(/^[A-Z]{4}0[A-Z0-9]{6}$/) }).strict(),
-  z.object({ method: z.literal('UPI'), upiId: z.string().trim().max(100).regex(/^[A-Za-z0-9._-]{2,}@[A-Za-z0-9.-]{2,}$/) }).strict(),
-  z.object({ method: z.literal('QR'), mimeType: z.enum(['image/png', 'image/jpeg']), imageBase64: z.string().min(12).max(Math.ceil(qrLimit / 3) * 4).regex(/^[A-Za-z0-9+/]+={0,2}$/) }).strict()
+  z.object({ ...bankFields, ...holderFields }).strict(),
+  z.object({ ...upiFields, ...holderFields }).strict(),
+  z.object({ ...qrFields, ...holderFields }).strict()
 ]);
+// Old encrypted destinations may contain only the method fields and a bank account name.
+const legacyHolderFields = { accountName: savedAccountName.optional(), mobileNumber: holderFields.mobileNumber.optional() };
+const storedPayoutDetails = z.discriminatedUnion('method', [
+  z.object({ ...bankFields, ...legacyHolderFields, accountName: savedAccountName }).strict(),
+  z.object({ ...upiFields, ...legacyHolderFields }).strict(),
+  z.object({ ...qrFields, ...legacyHolderFields }).strict()
+]);
+const completeHolder = z.object(holderFields);
+const updatePayoutHolder = z.object({ ...holderFields, destinationVersion: z.string().uuid() }).strict();
 type Details = z.infer<typeof payoutDetails>;
+type StoredDetails = z.infer<typeof storedPayoutDetails>;
 type Destination = { method: Details['method']; masked: string; encrypted_details: string; version: string; updated_at: string };
 type AdminRequest = { adminUserId: string };
 const destinationQuery = 'SELECT method, masked, encrypted_details, version, updated_at FROM sales_payout_destinations WHERE partner_id = ?';
@@ -70,19 +101,35 @@ function encrypt(details: Details, partnerId: string, version: string) {
   return Buffer.concat([nonce, cipher.getAuthTag(), ciphertext]).toString('base64');
 }
 
-function decrypt(destination: Destination, partnerId: string): Details {
+function decrypt(destination: Destination, partnerId: string): StoredDetails {
   const key = requiredKey();
   try {
     const record = Buffer.from(destination.encrypted_details, 'base64');
     const decipher = createDecipheriv('aes-256-gcm', key, record.subarray(0, 12));
     decipher.setAuthTag(record.subarray(12, 28));
     decipher.setAAD(associatedData(partnerId, destination.version, destination.method));
-    const value = payoutDetails.parse(JSON.parse(Buffer.concat([decipher.update(record.subarray(28)), decipher.final()]).toString('utf8')));
+    const value = storedPayoutDetails.parse(JSON.parse(Buffer.concat([decipher.update(record.subarray(28)), decipher.final()]).toString('utf8')));
     if (value.method !== destination.method) throw new Error('Saved payout method mismatch');
     return value;
   } catch {
     throw new ServiceUnavailableException('The saved payout details are unavailable. Contact Brandspire support.');
   }
+}
+
+function holderIsComplete(details: StoredDetails | null): details is Details {
+  return details !== null && completeHolder.safeParse(details).success;
+}
+
+function destinationSummary(destination: Destination | undefined, details: StoredDetails | null) {
+  const complete = holderIsComplete(details);
+  return {
+    method: destination?.method ?? null,
+    masked: destination?.masked ?? null,
+    version: destination?.version ?? null,
+    updatedAt: destination?.updated_at ?? null,
+    holderDetailsRequired: details !== null && !complete,
+    holderMobileMasked: complete ? `••••••${details.mobileNumber.slice(-4)}` : null
+  };
 }
 
 function maskedDetails(details: Details) {
@@ -116,13 +163,15 @@ export class SalesPayoutService {
   async own(request: FirebaseRequest) {
     const partner = await this.sales.assertApproved(request);
     const [destination, history] = await Promise.all([this.destination(partner.id), this.history(partner.id)]);
-    return { configured: isSalesPayoutConfigured(), method: destination?.method ?? null, masked: destination?.masked ?? null, updatedAt: destination?.updated_at ?? null, history };
+    const configured = isSalesPayoutConfigured();
+    const details = configured && destination ? decrypt(destination, partner.id) : null;
+    return { configured, ...destinationSummary(destination, details), history };
   }
 
   async save(request: FirebaseRequest, input: unknown) {
     const partner = await this.sales.assertApproved(request);
     const parsed = payoutDetails.safeParse(input);
-    if (!parsed.success) throw new BadRequestException('Check the payout details and try again.');
+    if (!parsed.success) throw new BadRequestException('Enter the account holder’s full name, a valid Indian mobile number and the payout details.');
     const details = parsed.data;
     const masked = maskedDetails(details);
     const version = randomUUID();
@@ -137,6 +186,31 @@ export class SalesPayoutService {
     return this.own(request);
   }
 
+  async updateHolder(request: FirebaseRequest, input: unknown) {
+    const partner = await this.sales.assertApproved(request);
+    const parsed = updatePayoutHolder.safeParse(input);
+    if (!parsed.success) throw new BadRequestException('Enter the account holder’s full name and a valid Indian mobile number.');
+    const { destinationVersion, ...holder } = parsed.data;
+
+    await this.database.transaction(async tx => {
+      const result = await tx.execute({ sql: destinationQuery, args: [partner.id] });
+      const destination = readDestination(result.rows[0]);
+      if (destination?.version !== destinationVersion) throw new ConflictException('Payout details changed. Refresh before updating the account holder.');
+      const details: Details = { ...decrypt(destination, partner.id), ...holder };
+      const version = randomUUID();
+      const ciphertext = encrypt(details, partner.id, version);
+      const saved = await tx.execute({
+        sql: `UPDATE sales_payout_destinations
+              SET encrypted_details = ?, version = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+              WHERE partner_id = ? AND version = ?
+                AND EXISTS (SELECT 1 FROM sales_partners WHERE id = ? AND status = 'APPROVED')`,
+        args: [ciphertext, version, partner.id, destination.version, partner.id]
+      });
+      if (!saved.rowsAffected) throw new ConflictException('Your payout details or partner access changed. Refresh and try again.');
+    });
+    return this.own(request);
+  }
+
   async reveal(partnerId: string, adminId: string) {
     if (!z.string().uuid().safeParse(partnerId).success) throw new BadRequestException('Invalid sales partner.');
     const partner = await this.database.execute('SELECT id FROM sales_partners WHERE id = ?', [partnerId]);
@@ -146,12 +220,12 @@ export class SalesPayoutService {
     ]);
     const configured = isSalesPayoutConfigured();
     const details = configured && destination ? decrypt(destination, partnerId) : null;
-    if (details) await this.database.execute(
+    const complete = holderIsComplete(details);
+    if (complete) await this.database.execute(
       `INSERT INTO audit_logs(id, actor_user_id, actor_role, action, entity_type, entity_id)
        VALUES (?, ?, 'ADMIN', 'SALES_PAYOUT_DESTINATION_VIEWED', 'sales_partner', ?)`,
       [randomUUID(), adminId, partnerId]);
-    return { configured, method: destination?.method ?? null, masked: destination?.masked ?? null,
-      updatedAt: destination?.updated_at ?? null, version: destination?.version ?? null, details, history, referralRewards };
+    return { configured, ...destinationSummary(destination, details), details: complete ? details : null, history, referralRewards };
   }
 
   async record(adminId: string, input: unknown) {
@@ -184,7 +258,9 @@ export class SalesPayoutService {
       const savedDestination = await tx.execute({ sql: destinationQuery, args: [partnerId] });
       const destination = readDestination(savedDestination.rows[0]);
       if (destination?.version !== destinationVersion) throw new ConflictException('Payout details changed. Confirm the correct destination before recording this payment.');
-      decrypt(destination, partnerId);
+      if (!holderIsComplete(decrypt(destination, partnerId))) {
+        throw new ConflictException('The partner must add the account holder’s full name and mobile number before a new payout.');
+      }
       const selectedGroups = groups.filter(group => group.ids.length).map(group => ({
         ...group,
         unpaidSelection: `WHERE ${group.partnerColumn} = ? AND paid_at IS NULL AND payout_id IS NULL AND id IN (${group.ids.map(() => '?').join(',')})`
@@ -223,15 +299,26 @@ export class SalesPayoutService {
 @UseGuards(FirebaseAuthGuard)
 export class SalesPayoutController {
   constructor(private readonly payouts: SalesPayoutService) {}
-  @Get() async own(@Req() request: FirebaseRequest) { return { success: true, data: await this.payouts.own(request) }; }
-  @Put() async save(@Req() request: FirebaseRequest, @Body() input: unknown) { return { success: true, data: await this.payouts.save(request, input) }; }
+  @Get()
+  @Header('Cache-Control', 'private, no-store')
+  async own(@Req() request: FirebaseRequest) { return { success: true, data: await this.payouts.own(request) }; }
+  @Put()
+  @Header('Cache-Control', 'private, no-store')
+  async save(@Req() request: FirebaseRequest, @Body() input: unknown) { return { success: true, data: await this.payouts.save(request, input) }; }
+  @Patch('holder')
+  @Header('Cache-Control', 'private, no-store')
+  async updateHolder(@Req() request: FirebaseRequest, @Body() input: unknown) {
+    return { success: true, data: await this.payouts.updateHolder(request, input) };
+  }
 }
 
 @Controller('admin/sales')
 @UseGuards(AdminAuthGuard)
 export class SalesPayoutAdminController {
   constructor(private readonly payouts: SalesPayoutService) {}
-  @Get('partners/:id/payout') async reveal(@Param('id') id: string, @Req() request: AdminRequest) {
+  @Get('partners/:id/payout')
+  @Header('Cache-Control', 'private, no-store')
+  async reveal(@Param('id') id: string, @Req() request: AdminRequest) {
     return { success: true, data: await this.payouts.reveal(id, request.adminUserId) };
   }
   @Post('payouts') async record(@Req() request: AdminRequest, @Body() input: unknown) {

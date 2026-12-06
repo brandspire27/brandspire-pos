@@ -1,3 +1,5 @@
+import type { PayoutDestination } from '../../sales/sales-api';
+
 export type PartnerStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'SUSPENDED';
 
 export type Partner = {
@@ -49,17 +51,13 @@ export type Installation = {
   paidAt: string | null;
 };
 
-type PayoutDestination =
-  | { method: 'BANK'; accountName: string; accountNumber: string; ifsc: string }
-  | { method: 'UPI'; upiId: string }
-  | { method: 'QR'; imageBase64: string; mimeType: 'image/png' | 'image/jpeg' };
-
 export type Payout = {
   configured: boolean;
   method: 'BANK' | 'UPI' | 'QR' | null;
   masked: string | null;
   updatedAt: string | null;
   version: string | null;
+  holderDetailsRequired: boolean;
   details: PayoutDestination | null;
   history: { id: string; amountPaise: number; reference: string; paidAt: string }[];
   referralRewards: { id: string; amountPaise: number; referredPartnerName: string; createdAt: string; paidAt: string | null }[];

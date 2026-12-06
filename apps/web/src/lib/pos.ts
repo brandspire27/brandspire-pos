@@ -1,4 +1,5 @@
-import { ApiRequestError, authenticatedApiRequest, getFirebaseAuth } from '@/lib/firebase';
+import { ApiRequestError, authenticatedApiRequest, getFirebaseAuth, isTransientStartupRequest } from '@/lib/firebase';
+import { retryStartupRead } from '@/lib/api-startup';
 import { withRequestDeadline } from '@/lib/request-deadline';
 import type { User } from 'firebase/auth';
 
@@ -70,7 +71,8 @@ export async function getCurrentOrganization(): Promise<CurrentOrganization | nu
     if (!user) { clearWorkspaceCache(); return null; }
     if (workspaceRequest?.user === user && !workspaceRequest.signal.aborted) return workspaceRequest.result;
 
-    const result = (async () => {
+    const result = retryStartupRead(async () => {
+      if (auth.currentUser !== user) return null;
       try {
         const response = await authenticatedApiRequest<{ success: true; data: CurrentOrganization | null }>('/pos/workspace', { signal });
         if (auth.currentUser !== user) throw new ApiRequestError(401);
@@ -87,12 +89,12 @@ export async function getCurrentOrganization(): Promise<CurrentOrganization | nu
         }
         throw error;
       }
-    })();
+    }, isTransientStartupRequest, signal);
     const entry = { user, signal, result };
     workspaceRequest = entry;
     try { return await result; }
     finally { if (workspaceRequest === entry) workspaceRequest = undefined; }
-  });
+  }, 80_000);
 }
 
 export function isSubscriptionUsable(status: string, endsAt: string | null) {

@@ -30,16 +30,22 @@ export type SalesDashboard = {
   referralRewards: ReferralReward[];
 };
 
-export type PayoutDestination =
-  | { method: 'BANK'; accountName: string; accountNumber: string; ifsc: string }
+export type PayoutHolderDetails = { accountName: string; mobileNumber: string };
+
+export type PayoutDestination = PayoutHolderDetails & (
+  | { method: 'BANK'; accountNumber: string; ifsc: string }
   | { method: 'UPI'; upiId: string }
-  | { method: 'QR'; imageBase64: string; mimeType: 'image/png' | 'image/jpeg' };
+  | { method: 'QR'; imageBase64: string; mimeType: 'image/png' | 'image/jpeg' }
+);
 
 export type PartnerPayoutData = {
   configured: boolean;
   method: PayoutDestination['method'] | null;
   masked: string | null;
   updatedAt: string | null;
+  version: string | null;
+  holderDetailsRequired: boolean;
+  holderMobileMasked: string | null;
   history: Array<{ id: string; amountPaise: number; reference: string; paidAt: string }>;
 };
 

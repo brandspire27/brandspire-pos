@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { optionalSalesPartnerCode } from '../src/lib/sales-partner-code.ts';
+import { optionalSalesPartnerCode, salesInstallerCode, salesInstallerLink, salesInviteCode, salesInviteLink } from '../src/lib/sales-partner-code.ts';
 
 assert.equal(optionalSalesPartnerCode(null, 'installer'), undefined);
 assert.equal(optionalSalesPartnerCode('  ', 'referral'), undefined);
@@ -8,4 +8,16 @@ assert.equal(optionalSalesPartnerCode('sp-000000000000000a', 'referral'), 'SP-00
 assert.throws(() => optionalSalesPartnerCode('SP-00000000000000', 'installer'), /complete installer code/);
 assert.throws(() => optionalSalesPartnerCode('SP-1234ABCD EF901234', 'referral'), /complete referral code/);
 assert.throws(() => optionalSalesPartnerCode('SP-1234ABCDEG901234', 'installer'), /complete installer code/);
-console.log('Optional installer and referral codes accept valid input and reject incomplete or mistyped codes.');
+const invite = new URL(salesInviteLink('https://web.example.test', 'SP-1234ABCDEF901234'));
+assert.equal(invite.pathname, '/sales');
+assert.equal(salesInviteCode(invite.search), 'SP-1234ABCDEF901234');
+assert.equal(salesInviteCode('?ref=%20sp-1234abcdef901234%20'), 'SP-1234ABCDEF901234');
+assert.equal(salesInviteCode('?ref=OWN-123456ABCDEF'), '');
+assert.equal(salesInviteCode('?installerCode=SP-1234ABCDEF901234'), '');
+const installation = new URL(salesInstallerLink('https://web.example.test', 'SP-1234ABCDEF901234'));
+assert.equal(installation.pathname, '/auth/signup');
+assert.equal(salesInstallerCode(installation.search), 'SP-1234ABCDEF901234');
+assert.equal(salesInstallerCode('?installerCode=%20sp-1234abcdef901234%20'), 'SP-1234ABCDEF901234');
+assert.equal(salesInstallerCode(invite.search), '');
+assert.equal(salesInstallerCode('?installerCode=OWN-123456ABCDEF'), '');
+console.log('Sales invite and shop signup link checks passed.');

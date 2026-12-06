@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { FormEvent, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { ApiRequestError, getFirebaseAuth, wakeApiForSignIn } from '@/lib/firebase';
-import { signInWithEmailAndPassword, signOut } from 'firebase/auth';
+import { onAuthStateChanged, signInWithEmailAndPassword, signOut, type User } from 'firebase/auth';
 import { getPostLoginRoute } from '@/lib/auth-routing';
 import PasswordInput from '@/components/auth/PasswordInput';
 import { signInErrorMessage, type SignInErrorMessage, type SignInPhase } from '@/lib/auth-error-message';
@@ -14,16 +14,20 @@ export default function LoginPage() {
   const router = useRouter();
   const [phase, setPhase] = useState<SignInPhase | null>(null);
   const [takingLonger, setTakingLonger] = useState(false);
-  const [retryUid, setRetryUid] = useState<string | null>(null);
+  const [savedUser, setSavedUser] = useState<User | null>(null);
+  const [showCredentials, setShowCredentials] = useState(false);
   const [error, setError] = useState<SignInErrorMessage | null>(null);
-  const submitting = useRef(false);
+  const request = useRef<AbortController | null>(null);
   const loading = phase !== null;
+  const canContinue = savedUser && !showCredentials;
 
   useEffect(() => {
     wakeApiForSignIn();
-    try { void getFirebaseAuth().authStateReady().catch(() => undefined); }
+    try { return onAuthStateChanged(getFirebaseAuth(), setSavedUser); }
     catch { /* Display setup failures only when the user signs in. */ }
   }, []);
+
+  useEffect(() => () => request.current?.abort(), []);
 
   useEffect(() => {
     setTakingLonger(false);
@@ -33,10 +37,12 @@ export default function LoginPage() {
   }, [phase]);
 
   async function openWorkspace(emailAndPassword?: { email: string; password: string; clearPassword: () => void }) {
-    if (submitting.current) return;
-    submitting.current = true;
+    if (request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    const signal = controller.signal;
     let step: SignInPhase = emailAndPassword ? 'credentials' : 'workspace';
-    let uid = emailAndPassword ? null : retryUid;
+    let uid = emailAndPassword ? null : savedUser?.uid;
     setPhase(step);
     setError(null);
     wakeApiForSignIn();
@@ -44,32 +50,39 @@ export default function LoginPage() {
       const auth = getFirebaseAuth();
       if (emailAndPassword) {
         const credential = await signInWithEmailAndPassword(auth, emailAndPassword.email, emailAndPassword.password);
+        if (signal.aborted) return;
         uid = credential.user.uid;
         emailAndPassword.clearPassword();
+        setSavedUser(credential.user);
+        setShowCredentials(false);
         step = 'workspace';
         setPhase(step);
       }
       if (!uid || auth.currentUser?.uid !== uid) throw new ApiRequestError(401);
-      const route = await getPostLoginRoute();
+      const route = await getPostLoginRoute(signal);
+      if (signal.aborted) return;
       if (auth.currentUser?.uid !== uid) throw new ApiRequestError(401);
       router.replace(route);
     } catch (reason) {
+      if (signal.aborted) return;
       const copy = signInErrorMessage(reason, step);
       const sessionRejected = reason instanceof ApiRequestError && [401, 403].includes(reason.status);
       if (uid && !sessionRejected) {
-        setRetryUid(uid);
-        setError({ ...copy, message: 'Your sign-in was confirmed. Try opening the workspace again without re-entering your password.' });
+        setError(reason instanceof ApiRequestError && reason.status === 429 ? copy : {
+          ...copy, message: 'Your sign-in was confirmed. Try opening the workspace again without re-entering your password.'
+        });
       } else {
         if (sessionRejected && uid) {
           const auth = getFirebaseAuth();
           if (auth.currentUser?.uid === uid) await signOut(auth).catch(() => undefined);
+          if (signal.aborted) return;
+          setShowCredentials(true);
         }
-        setRetryUid(null);
         setError(copy);
       }
     } finally {
-      submitting.current = false;
-      setPhase(null);
+      if (request.current === controller) request.current = null;
+      if (!signal.aborted) setPhase(null);
     }
   }
 
@@ -86,7 +99,7 @@ export default function LoginPage() {
 
   const busyCopy = phase === 'credentials'
     ? (takingLonger ? 'Checking your sign-in is taking a little longer…' : 'Checking your sign-in…')
-    : (takingLonger ? 'The workspace is taking longer to respond. This can happen after a quiet period.' : 'Opening your workspace…');
+    : (takingLonger ? 'Your sign-in is confirmed. The workspace is still connecting…' : 'Opening your workspace…');
 
   return (
     <main className="auth-wrap">
@@ -98,9 +111,14 @@ export default function LoginPage() {
         </div>
         {loading && <p className="muted" role="status" aria-live="polite">{busyCopy}</p>}
         {error && <div className="form-error" role="alert"><strong>{error.title}</strong><p>{error.message}</p></div>}
-        {retryUid ? <div className="form-actions" aria-busy={loading}>
-          <button className="btn" type="button" disabled={loading} onClick={() => { setRetryUid(null); setError(null); }}>Use another account</button>
-          <button className="btn btn-primary" type="button" disabled={loading} onClick={() => void openWorkspace()}>{loading ? 'Opening…' : 'Try opening workspace again'}</button>
+        {canContinue ? <div aria-busy={loading}>
+          {savedUser.email && <p className="muted">Continue as <strong>{savedUser.email}</strong>.</p>}
+          <div className="form-actions">
+            <button className="btn" type="button" disabled={loading} onClick={() => { setShowCredentials(true); setError(null); }}>Use another account</button>
+            <button className="btn btn-primary" type="button" disabled={loading} onClick={() => void openWorkspace()}>
+              {loading ? 'Opening…' : error ? 'Try opening workspace again' : 'Continue to workspace'}
+            </button>
+          </div>
         </div> : <form onSubmit={handleSubmit} aria-busy={loading}>
           <div className="field"><label htmlFor="email">Email address</label><input autoFocus className="input" id="email" name="email" type="email" autoComplete="email" required /></div>
           <div className="field" style={{ marginTop: 14 }}><label htmlFor="password">Password</label><PasswordInput id="password" name="password" autoComplete="current-password" required /></div>

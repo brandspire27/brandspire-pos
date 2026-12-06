@@ -1,22 +1,17 @@
-import { ApiRequestError, authenticatedApiRequest } from '@/lib/firebase';
+import { ApiRequestError, authenticatedApiRequest, isTransientStartupRequest } from '@/lib/firebase';
+import { retryStartupRead } from '@/lib/api-startup';
 import { withRequestDeadline } from '@/lib/request-deadline';
 import { workspaceRoute } from '@/lib/workspace-route';
 
-export async function getPostLoginRoute() {
-  return withRequestDeadline(async signal => {
-    async function lookup() {
+export function getPostLoginRoute(callerSignal?: AbortSignal) {
+  return withRequestDeadline(signal => retryStartupRead(
+    async () => {
       const response = await authenticatedApiRequest<unknown>('/auth/route', { signal });
       const route = workspaceRoute(response);
       if (!route) throw new ApiRequestError(503);
       return route;
-    }
-    try { return await lookup(); }
-    catch (error) {
-      if (!(error instanceof ApiRequestError) || ![502, 503, 504].includes(error.status)) throw error;
-      // The hosting edge may return an HTML startup page before requests reach the API.
-      await new Promise<void>(resolve => setTimeout(resolve, 1_500));
-      signal.throwIfAborted();
-      return lookup();
-    }
-  });
+    },
+    isTransientStartupRequest,
+    signal
+  ), 80_000, callerSignal);
 }

@@ -1,13 +1,14 @@
 'use client';
 
 import { type FormEvent, useEffect, useRef, useState } from 'react';
-import { rupees, salesDate, salesError, salesRequest, type PartnerPayoutData, type PayoutDestination } from './sales-api';
+import { rupees, salesDate, salesError, salesRequest, type PartnerPayoutData, type PayoutDestination, type PayoutHolderDetails } from './sales-api';
 import styles from './portal.module.css';
 
 const MAX_QR_SIZE = 350 * 1024;
 const methods = { BANK: 'Bank account', UPI: 'UPI ID', QR: 'Payment QR' } as const;
+type PayoutEdit = 'method' | 'holder' | null;
 
-async function readQR(file: FormDataEntryValue | null): Promise<PayoutDestination> {
+async function readQR(file: FormDataEntryValue | null, holder: PayoutHolderDetails): Promise<PayoutDestination> {
   if (!(file instanceof File) || !file.size) throw new Error('Choose your payment QR image.');
   if (file.type !== 'image/png' && file.type !== 'image/jpeg') throw new Error('Choose a PNG or JPG image.');
   if (file.size > MAX_QR_SIZE) throw new Error('Choose an image no larger than 350 KB.');
@@ -16,13 +17,13 @@ async function readQR(file: FormDataEntryValue | null): Promise<PayoutDestinatio
   for (let offset = 0; offset < bytes.length; offset += 0x4000) {
     chunks.push(String.fromCharCode(...bytes.subarray(offset, offset + 0x4000)));
   }
-  return { method: 'QR', imageBase64: btoa(chunks.join('')), mimeType: file.type };
+  return { ...holder, method: 'QR', imageBase64: btoa(chunks.join('')), mimeType: file.type };
 }
 
 export default function PartnerPayout() {
   const [data, setData] = useState<PartnerPayoutData | null>(null);
   const [method, setMethod] = useState<PayoutDestination['method']>('BANK');
-  const [editing, setEditing] = useState(false);
+  const [editing, setEditing] = useState<PayoutEdit>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -36,16 +37,25 @@ export default function PartnerPayout() {
       if (!active) return;
       setData(result);
       setMethod(result.method ?? 'BANK');
-      setEditing(result.configured && !result.method);
+      if (result.configured) {
+        setEditing(result.holderDetailsRequired && result.version ? 'holder' : result.method ? null : 'method');
+      }
     }).catch(reason => {
       if (active) setError(salesError(reason, 'Could not load your payout details.'));
     }).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [attempt]);
 
+  function startEdit(next: PayoutEdit) {
+    setError('');
+    setMessage('');
+    setMethod(data?.method ?? 'BANK');
+    setEditing(next);
+  }
+
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (submitting.current) return;
+    if (submitting.current || !editing) return;
     const form = event.currentTarget;
     const fields = new FormData(form);
     const field = (name: string) => String(fields.get(name) ?? '').trim();
@@ -54,18 +64,28 @@ export default function PartnerPayout() {
     setError('');
     setMessage('');
     try {
-      let destination: PayoutDestination;
-      if (method === 'BANK') {
-        destination = { method, accountName: field('accountName'), accountNumber: field('accountNumber'), ifsc: field('ifsc').toUpperCase() };
-      } else if (method === 'UPI') {
-        destination = { method, upiId: field('upiId') };
+      const holder = { accountName: field('accountName'), mobileNumber: field('mobileNumber') };
+      let result: PartnerPayoutData;
+      if (editing === 'holder') {
+        if (!data?.version) throw new Error('Reload payouts before updating your saved details.');
+        result = await salesRequest<PartnerPayoutData>('/payout/holder', {
+          method: 'PATCH',
+          body: JSON.stringify({ ...holder, destinationVersion: data.version })
+        });
       } else {
-        destination = await readQR(fields.get('qr'));
+        let destination: PayoutDestination;
+        if (method === 'BANK') {
+          destination = { ...holder, method, accountNumber: field('accountNumber'), ifsc: field('ifsc').toUpperCase() };
+        } else if (method === 'UPI') {
+          destination = { ...holder, method, upiId: field('upiId') };
+        } else {
+          destination = await readQR(fields.get('qr'), holder);
+        }
+        result = await salesRequest<PartnerPayoutData>('/payout', { method: 'PUT', body: JSON.stringify(destination) });
       }
-      const result = await salesRequest<PartnerPayoutData>('/payout', { method: 'PUT', body: JSON.stringify(destination) });
       form.reset();
       setData(result);
-      setEditing(false);
+      setEditing(null);
       setMessage('Payout details saved.');
     } catch (reason) {
       setError(salesError(reason, 'Could not save your payout details.'));
@@ -87,26 +107,44 @@ export default function PartnerPayout() {
     {data && <>
       {!data.configured && <p className={styles.empty}>Payout setup is currently unavailable. Contact Brandspire support for help.</p>}
       {data.method && <div className={styles.destination}>
-        <div><strong>{methods[data.method]}</strong><p>{data.masked} · Updated {salesDate(data.updatedAt)}</p></div>
-        {data.configured && !editing && <button type="button" className="btn" onClick={() => { setError(''); setMessage(''); setEditing(true); }}>Change payout details</button>}
+        <div>
+          <strong>{methods[data.method]}</strong><p>{data.masked} · Updated {salesDate(data.updatedAt)}</p>
+          {data.holderMobileMasked && <p>Account holder mobile {data.holderMobileMasked}</p>}
+        </div>
+        {data.configured && !editing && <button type="button" className="btn" onClick={() => startEdit(data.holderDetailsRequired && data.version ? 'holder' : 'method')}>
+          {data.holderDetailsRequired ? 'Add account holder details' : 'Change payout details'}
+        </button>}
       </div>}
+      {data.configured && data.holderDetailsRequired && <p role="status">Add the account holder’s full name and mobile number before your next payout.</p>}
       {data.configured && editing && <form onSubmit={event => void save(event)} className={styles.form} autoComplete="off">
         <fieldset disabled={saving} className={styles.fieldset}>
-          <div className="field"><label htmlFor="sales-payout-method">Payment method</label>
+          {editing === 'method' && <div className="field"><label htmlFor="sales-payout-method">Payment method</label>
             <select className="select" id="sales-payout-method" value={method} onChange={event => { setMethod(event.target.value as PayoutDestination['method']); setError(''); }}>
               {Object.entries(methods).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
             </select>
+          </div>}
+          <div className={styles.formGrid}>
+            <div className="field">
+              <label htmlFor="sales-account-name">Account holder’s full name</label>
+              <input className="input" id="sales-account-name" name="accountName" required minLength={2} maxLength={100} aria-describedby="sales-account-name-help"/>
+              <small id="sales-account-name-help">Enter the name as it appears on the bank account.</small>
+            </div>
+            <div className="field">
+              <label htmlFor="sales-account-mobile">Account holder’s mobile number</label>
+              <input className="input" id="sales-account-mobile" name="mobileNumber" type="tel" inputMode="tel" required maxLength={20} aria-describedby="sales-account-mobile-help"/>
+              <small id="sales-account-mobile-help">Enter a 10-digit Indian mobile number. You can include +91.</small>
+            </div>
           </div>
-          {method === 'BANK' && <div className={styles.formGrid}>
-            <div className="field"><label htmlFor="sales-account-name">Account holder name</label><input className="input" id="sales-account-name" name="accountName" required minLength={2} maxLength={100}/></div>
+          {editing === 'method' && method === 'BANK' && <div className={styles.formGrid}>
             <div className="field"><label htmlFor="sales-account-number">Account number</label><input className="input" id="sales-account-number" name="accountNumber" inputMode="numeric" pattern="[0-9]{8,24}" title="Enter 8 to 24 digits" required/></div>
             <div className="field"><label htmlFor="sales-ifsc">IFSC</label><input className="input" id="sales-ifsc" name="ifsc" pattern="[A-Za-z]{4}0[A-Za-z0-9]{6}" title="Enter the 11-character IFSC" autoCapitalize="characters" required/></div>
           </div>}
-          {method === 'UPI' && <div className="field"><label htmlFor="sales-upi-id">UPI ID</label><input className="input" id="sales-upi-id" name="upiId" autoCapitalize="none" spellCheck={false} placeholder="name@provider" maxLength={100} required/></div>}
-          {method === 'QR' && <div className="field"><label htmlFor="sales-qr">Upload payment QR</label><input className="input" id="sales-qr" name="qr" type="file" accept="image/png,image/jpeg" aria-describedby="sales-qr-help" required/><small id="sales-qr-help">PNG or JPG, up to 350 KB.</small></div>}
+          {editing === 'method' && method === 'UPI' && <div className="field"><label htmlFor="sales-upi-id">UPI ID</label><input className="input" id="sales-upi-id" name="upiId" autoCapitalize="none" spellCheck={false} placeholder="name@provider" maxLength={100} required/></div>}
+          {editing === 'method' && method === 'QR' && <div className="field"><label htmlFor="sales-qr">Upload payment QR</label><input className="input" id="sales-qr" name="qr" type="file" accept="image/png,image/jpeg" aria-describedby="sales-qr-help" required/><small id="sales-qr-help">PNG or JPG, up to 350 KB.</small></div>}
           <div className={styles.actions}>
-            <button type="submit" className="btn btn-primary">{saving ? 'Saving…' : 'Save payout details'}</button>
-            {data.method && <button type="button" className="btn" onClick={() => { setEditing(false); setError(''); }}>Cancel</button>}
+            <button type="submit" className="btn btn-primary">{saving ? 'Saving…' : editing === 'holder' ? 'Save account holder details' : 'Save payout details'}</button>
+            {editing === 'holder' && <button type="button" className="btn" onClick={() => startEdit('method')}>Change payment method</button>}
+            {data.method && <button type="button" className="btn" onClick={() => startEdit(null)}>Cancel</button>}
           </div>
         </fieldset>
       </form>}
