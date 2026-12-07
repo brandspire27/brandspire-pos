@@ -9,11 +9,23 @@ import { addBillingPeriod } from '../payments/cashfree-orders.service';
 import { enabledOwnerOrganization } from './owner-referral-code';
 
 const completionSchema = z.strictObject({ installationComplete: z.literal(true) });
+const adminFilterSchema = z.object({
+  search: z.string().trim().max(120).default(''),
+  status: z.enum(['ALL', 'PENDING', 'AWARDED', 'DEFERRED', 'REJECTED']).default('ALL')
+});
 const statusColumn = `CASE
   WHEN r.awarded_at IS NOT NULL THEN 'AWARDED'
   WHEN a.status = 'REJECTED' THEN 'REJECTED'
   WHEN r.installation_completed_at IS NOT NULL THEN 'DEFERRED'
   ELSE 'PENDING' END`;
+
+const claimSources = `FROM owner_referrals r JOIN owner_applications a ON a.id = r.application_id
+  JOIN owner_referral_codes c ON c.organization_id = r.referrer_organization_id
+  JOIN organizations inviter ON inviter.id = r.referrer_organization_id
+  JOIN user_profiles inviter_profile ON inviter_profile.firebase_uid = inviter.owner_user_id
+  LEFT JOIN owner_applications inviter_application ON inviter_application.auth_user_id = inviter.owner_user_id`;
+const referrerOwner = 'COALESCE(inviter_application.owner_name, inviter_profile.display_name)';
+const searchColumns = ['c.code', 'inviter.name', referrerOwner, 'a.business_name', 'a.owner_name', 'a.email', 'a.phone'];
 
 // The checkout row is the persisted result of server-side Cashfree verification
 // or Admin cash collection. The read and completion use the same eligibility.
@@ -21,7 +33,7 @@ const evidence = `WITH claims AS (
   SELECT r.*, c.code, a.status AS application_status, a.owner_name AS referred_owner_name,
     a.business_name AS referred_business_name, a.email AS referred_owner_email, a.phone AS referred_owner_phone,
     a.installation_payment_method, inviter.name AS referrer_business_name,
-    COALESCE(inviter_application.owner_name, inviter_profile.display_name) AS referrer_owner_name,
+    ${referrerOwner} AS referrer_owner_name,
     (SELECT o.id FROM organizations o
      WHERE o.owner_user_id = a.auth_user_id AND o.id <> r.referrer_organization_id
        AND (r.referred_organization_id IS NULL OR o.id = r.referred_organization_id)
@@ -39,11 +51,7 @@ const evidence = `WITH claims AS (
     (SELECT s.status FROM installation_checkout_sessions s WHERE s.application_id = a.id
      ORDER BY s.created_at DESC, s.id DESC LIMIT 1) AS checkout_status,
     ${statusColumn} AS status
-  FROM owner_referrals r JOIN owner_applications a ON a.id = r.application_id
-  JOIN owner_referral_codes c ON c.organization_id = r.referrer_organization_id
-  JOIN organizations inviter ON inviter.id = r.referrer_organization_id
-  JOIN user_profiles inviter_profile ON inviter_profile.firebase_uid = inviter.owner_user_id
-  LEFT JOIN owner_applications inviter_application ON inviter_application.auth_user_id = inviter.owner_user_id`;
+  ${claimSources}`;
 const evidenceResult = `)
   SELECT claims.*, checkout.status AS verified_checkout_status,
     COALESCE(checkout.paid_at, checkout.collected_at) AS payment_verified_at
@@ -142,15 +150,33 @@ export class OwnerReferralService {
     );
   }
 
-  async admin(requestedPage?: string) {
-    const summary = summarize((await this.counts()).rows);
+  async admin(requestedPage?: string, search?: string, status?: string) {
+    const filter = adminFilterSchema.safeParse({ search, status });
+    if (!filter.success) throw new BadRequestException('Choose a valid referral status and use up to 120 search characters.');
+    const conditions: string[] = [];
+    const args: string[] = [];
+    if (filter.data.search) {
+      conditions.push(`(${searchColumns.map(column => `INSTR(LOWER(${column}), LOWER(?)) > 0`).join(' OR ')})`);
+      args.push(...searchColumns.map(() => filter.data.search));
+    }
+    if (filter.data.status !== 'ALL') {
+      conditions.push(`(${statusColumn}) = ?`);
+      args.push(filter.data.status);
+    }
+    const where = conditions.length ? ` WHERE ${conditions.join(' AND ')}` : '';
+    const [counts, matched] = await Promise.all([
+      this.counts(),
+      where ? this.database.execute(`SELECT COUNT(*) AS count ${claimSources}${where}`, args) : null
+    ]);
+    const summary = summarize(counts.rows);
+    const matchedCount = matched ? Number(matched.rows[0]?.count ?? 0) : summary.invitedCount;
     const pageSize = 50;
-    const lastPage = Math.max(1, Math.ceil(summary.invitedCount / pageSize));
+    const lastPage = Math.max(1, Math.ceil(matchedCount / pageSize));
     const page = /^\d{1,10}$/.test(requestedPage ?? '') ? Math.min(lastPage, Math.max(1, Number(requestedPage))) : 1;
     const result = await this.database.execute(
-      `${evidence}${evidenceResult}
+      `${evidence}${where}${evidenceResult}
        ORDER BY CASE claims.status WHEN 'DEFERRED' THEN 0 WHEN 'PENDING' THEN 1 ELSE 2 END,
-         claims.created_at DESC, claims.id DESC LIMIT ? OFFSET ?`, [acceptedCashfreeMode(), pageSize, (page - 1) * pageSize]
+         claims.created_at DESC, claims.id DESC LIMIT ? OFFSET ?`, [acceptedCashfreeMode(), ...args, pageSize, (page - 1) * pageSize]
     );
     const items = result.rows.map(row => ({
       ...ownerItem(row),
@@ -173,7 +199,7 @@ export class OwnerReferralService {
       previousAccessEndsAt: nullableText(row.previous_access_ends_at),
       deferredReason: nullableText(row.deferred_reason)
     }));
-    return { summary, items, page, pageSize };
+    return { summary, items, page, pageSize, matchedCount };
   }
 
   async complete(id: string, adminUserId: string, body: unknown) {

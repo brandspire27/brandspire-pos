@@ -234,8 +234,22 @@ try {
   assert.equal(history.body.data.page, 2);
   assert.equal(history.body.data.summary.invitedCount, pageSize + 1);
   assert.equal(history.body.data.items.length, 1);
+  const older = history.body.data.items[0];
+  const olderSearch = new URLSearchParams({ search: older.referredOwnerEmail.toUpperCase(), status: older.status, page: '2' });
+  const olderMatch = await call(`/admin/owner-referrals?${olderSearch}`, 'admin');
+  assert.equal(olderMatch.status, 200);
+  assert.equal(olderMatch.body.data.page, 1);
+  assert.equal(olderMatch.body.data.matchedCount, 1);
+  assert.equal(olderMatch.body.data.summary.invitedCount, pageSize + 1);
+  assert.deepEqual(olderMatch.body.data.items.map(item => item.id), [older.id]);
+  const awarded = await call('/admin/owner-referrals?status=AWARDED', 'admin');
+  assert.equal(awarded.body.data.matchedCount, 4);
+  assert.ok(awarded.body.data.items.every(item => item.status === 'AWARDED'));
+  assert.equal((await call('/admin/owner-referrals?search=%25', 'admin')).body.data.matchedCount, 0);
+  assert.equal((await call('/admin/owner-referrals?status=UNKNOWN', 'admin')).status, 400);
+  assert.equal((await call(`/admin/owner-referrals?${olderSearch}`, 'staff')).status, 401);
   assert.equal((await execute('PRAGMA foreign_key_check')).rows.length, 0);
-  console.log('Owner referral checks passed: private sharing, signup attribution, verified installation and payment, one-month reward, retry, stacking, and held access.');
+  console.log('Owner referral checks passed: private sharing, cross-page search, status filters, verified installation and payment, one-month reward, retry, stacking, and held access.');
 } finally {
   await app?.close();
   client.close();

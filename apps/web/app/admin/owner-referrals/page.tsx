@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { adminDate, adminRequest } from '@/lib/admin-api';
 import { withRequestDeadline } from '@/lib/request-deadline';
 import styles from './owner-referrals.module.css';
@@ -39,6 +39,7 @@ type Referral = {
 type ReferralData = {
   page: number;
   pageSize: number;
+  matchedCount: number;
   summary: {
     invitedCount: number;
     pendingCount: number;
@@ -52,6 +53,7 @@ type ReferralData = {
 type ApiResult<T> = { success: true; data: T };
 type Completion = { id: string; status: 'AWARDED' | 'DEFERRED' };
 type StatusFilter = 'ALL' | ReferralStatus;
+type ReferralQuery = { page: number; search: string; status: StatusFilter };
 
 const statusLabels: Record<ApplicationStatus | ReferralStatus, string> = {
   PENDING: 'Pending',
@@ -173,8 +175,8 @@ function ReferralCard({ referral, busy, submitting, onComplete }: {
 export default function AdminOwnerReferralsPage() {
   const router = useRouter();
   const [data, setData] = useState<ReferralData | null>(null);
-  const [filter, setFilter] = useState<StatusFilter>('ALL');
   const [search, setSearch] = useState('');
+  const [query, setQuery] = useState<ReferralQuery>({ page: 1, search: '', status: 'ALL' });
   const [loading, setLoading] = useState(true);
   const [workingId, setWorkingId] = useState<string | null>(null);
   const [error, setError] = useState('');
@@ -189,21 +191,44 @@ export default function AdminOwnerReferralsPage() {
     setError(reason instanceof Error ? reason.message : fallback);
   }, [router]);
 
-  const load = useCallback(async (page = 1) => {
+  useEffect(() => {
+    const controller = new AbortController();
+    const params = new URLSearchParams({ page: String(query.page) });
+    if (query.search) params.set('search', query.search);
+    if (query.status !== 'ALL') params.set('status', query.status);
+
+    void withRequestDeadline(signal => adminRequest<ApiResult<ReferralData>>(
+      `/owner-referrals?${params}`, { signal, cache: 'no-store' }
+    ), 70_000, controller.signal).then(result => {
+      controller.signal.throwIfAborted();
+      if (!result?.data?.summary || !Array.isArray(result.data.items) || !Number.isInteger(result.data.matchedCount)) {
+        throw new Error('Could not load Owner Referrals. Try again.');
+      }
+      setData(result.data);
+    }).catch(reason => {
+      if (controller.signal.aborted) return;
+      setData(null);
+      showError(reason, 'Could not load Owner Referrals.');
+    }).finally(() => {
+      if (!controller.signal.aborted) setLoading(false);
+    });
+    return () => controller.abort();
+  }, [query, showError]);
+
+  function load(next: ReferralQuery) {
     setLoading(true);
     setError('');
-    try {
-      const result = await withRequestDeadline(signal => adminRequest<ApiResult<ReferralData>>(`/owner-referrals?page=${page}`, { signal, cache: 'no-store' }));
-      if (!result?.data?.summary || !Array.isArray(result.data.items)) throw new Error('Could not load Owner Referrals. Try again.');
-      setData(result.data);
-    } catch (reason) {
-      showError(reason, 'Could not load Owner Referrals.');
-    } finally {
-      setLoading(false);
-    }
-  }, [showError]);
+    setQuery(next);
+  }
 
-  useEffect(() => { void load(); }, [load]);
+  function submitSearch(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!loading && workingId === null) load({ ...query, page: 1, search: search.trim() });
+  }
+
+  function loadPage(page: number) {
+    load({ ...query, page });
+  }
 
   async function complete(id: string) {
     if (workingId || loading) return;
@@ -219,7 +244,7 @@ export default function AdminOwnerReferralsPage() {
       setNotice(result.data.status === 'AWARDED'
         ? 'One free month granted to the referring shop.'
         : 'Installation confirmed. The reward remains on hold.');
-      await load(data?.page);
+      loadPage(data?.page ?? 1);
     } catch (reason) {
       showError(reason, 'Could not confirm the installation. Refresh before retrying.');
     } finally {
@@ -227,15 +252,8 @@ export default function AdminOwnerReferralsPage() {
     }
   }
 
-  const query = search.trim().toLocaleLowerCase();
-  const pageCount = data ? Math.max(1, Math.ceil(data.summary.invitedCount / data.pageSize)) : 1;
-  const shown = data?.items.filter(referral => {
-    if (filter !== 'ALL' && referral.status !== filter) return false;
-    return !query || [
-      referral.referrerBusinessName, referral.referredBusinessName, referral.referrerOwnerName,
-      referral.referredOwnerName, referral.referredOwnerEmail, referral.referredOwnerPhone, referral.code
-    ].some(value => value?.toLocaleLowerCase().includes(query));
-  }) ?? [];
+  const pageCount = data ? Math.max(1, Math.ceil(data.matchedCount / data.pageSize)) : 1;
+  const busy = loading || workingId !== null;
 
   return <main className="admin-shell">
     <aside className="admin-nav">
@@ -254,41 +272,45 @@ export default function AdminOwnerReferralsPage() {
       <header className="admin-page-head">
         <div><h1 id="owner-referrals-title">Owner Referrals</h1>
           <p>The referring shop earns one free month when the invited shop is approved, its installation charge is verified and installation is confirmed.</p></div>
-        <button className="btn btn-secondary" type="button" onClick={() => void load(data?.page)} disabled={loading || workingId !== null}>
+        <button className="btn btn-secondary" type="button" onClick={() => loadPage(data?.page ?? query.page)} disabled={busy}>
           {loading ? 'Refreshing…' : 'Refresh'}
         </button>
       </header>
       {error && <p className="form-error admin-error" role="alert">{error}</p>}
       {notice && <p className={styles.notice} role="status">{notice}</p>}
       {!data && loading && <p className="admin-panel admin-empty" role="status">Loading Owner Referrals…</p>}
-      {data && <>
-        <section className="admin-metric-grid" aria-label="Referral totals">
+      {data && <section className="admin-metric-grid" aria-label="Referral totals">
           <article><span>Invited applications</span><strong>{data.summary.invitedCount}</strong></article>
           <article><span>Pending</span><strong>{data.summary.pendingCount}</strong></article>
           <article><span>Months granted</span><strong>{data.summary.awardedCount}</strong></article>
           <article><span>Rewards on hold</span><strong>{data.summary.deferredCount}</strong></article>
-        </section>
-        <div className="admin-toolbar">
-          <input type="search" aria-label="Search referrals on this page" placeholder="Search this page by shop, owner or code" value={search} onChange={event => setSearch(event.target.value)} />
-          <select aria-label="Filter this page by reward status" value={filter} onChange={event => setFilter(event.target.value as StatusFilter)}>
-            <option value="ALL">All statuses on this page</option>
+      </section>}
+      <form className={`admin-toolbar ${styles.searchBar}`} role="search" aria-label="Owner referral records" onSubmit={submitSearch}>
+          <input type="search" aria-label="Search all referrals" placeholder="Search shop, owner, contact or code" value={search} maxLength={120} onChange={event => setSearch(event.target.value)} />
+          <button type="submit" className="btn btn-primary" disabled={busy}>Search</button>
+          <select aria-label="Filter by reward status" value={query.status} disabled={busy} onChange={event => load({
+            page: 1, search: search.trim(), status: event.target.value as StatusFilter
+          })}>
+            <option value="ALL">All statuses</option>
             <option value="PENDING">Pending</option>
             <option value="AWARDED">Month granted</option>
             <option value="DEFERRED">On hold</option>
-            <option value="REJECTED">Rejected ({data.summary.rejectedCount})</option>
+            <option value="REJECTED">Rejected</option>
           </select>
-        </div>
-        {shown.length ? <ul className={styles.list} aria-label="Owner referral records">
-          {shown.map(referral => <ReferralCard key={referral.id} referral={referral} busy={workingId !== null || loading} submitting={workingId === referral.id} onComplete={complete} />)}
+      </form>
+      {data && <>
+        <p className={styles.matchCount} role="status">{loading ? 'Finding referrals…' : `${data.matchedCount} matching ${data.matchedCount === 1 ? 'referral' : 'referrals'}`}</p>
+        {data.items.length ? <ul className={styles.list} aria-label="Owner referral records">
+          {data.items.map(referral => <ReferralCard key={referral.id} referral={referral} busy={busy} submitting={workingId === referral.id} onComplete={complete} />)}
         </ul> : <p className="admin-panel admin-empty">
-          {data.items.length ? 'No referrals on this page match the search and status.' : 'No owner referral applications yet.'}
+          {data.summary.invitedCount ? 'No referrals match your search and status.' : 'No owner referral applications yet.'}
         </p>}
         {pageCount > 1 && <nav className={styles.pagination} aria-label="Owner referral pages">
-          <button className="btn btn-secondary" type="button" disabled={data.page <= 1 || loading || workingId !== null}
-            onClick={() => void load(data.page - 1)}>Previous</button>
+          <button className="btn btn-secondary" type="button" disabled={data.page <= 1 || busy}
+            onClick={() => loadPage(data.page - 1)}>Previous</button>
           <span aria-live="polite">Page {data.page} of {pageCount}</span>
-          <button className="btn btn-secondary" type="button" disabled={data.page >= pageCount || loading || workingId !== null}
-            onClick={() => void load(data.page + 1)}>Next</button>
+          <button className="btn btn-secondary" type="button" disabled={data.page >= pageCount || busy}
+            onClick={() => loadPage(data.page + 1)}>Next</button>
         </nav>}
       </>}
     </section>

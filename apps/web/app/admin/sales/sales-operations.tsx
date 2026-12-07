@@ -72,7 +72,14 @@ export function SalesPartners({ partners, refresh, openPayout }: {
     </div>
     <SalesNotice notice={notice} />
     {review && <section className={styles.reviewBox} aria-label={`Review ${review.name}`}>
-      <div><h3>Review {review.name}</h3><p className="muted">{review.email} · {review.phone} · Applied {adminDate(review.createdAt)}</p></div>
+      <div>
+        <h3>Review {review.name}</h3>
+        <p className="muted">{review.email} · {review.phone} · Applied {adminDate(review.createdAt)}</p>
+        <p><strong>Referred by</strong>{' '}{review.referredByPartnerName
+          ?? (review.referredByPartnerId ? 'Partner details unavailable' : 'Direct signup')}
+          {review.referredByPartnerCode && <> · <code>{review.referredByPartnerCode}</code></>}
+        </p>
+      </div>
       <label className={styles.field}>Review note <textarea className="input" rows={2} maxLength={500} value={note} onChange={e => setNote(e.target.value)} placeholder="Optional, visible to the partner" disabled={busy} /></label>
       <div className={styles.actions}>
         {review.status !== 'APPROVED' && <button className="btn btn-primary" type="button" disabled={busy} onClick={() => void update('APPROVED')}>{busy ? 'Saving…' : review.status === 'SUSPENDED' ? 'Restore access' : 'Approve access'}</button>}

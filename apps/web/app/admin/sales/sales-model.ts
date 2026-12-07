@@ -16,6 +16,9 @@ export type Partner = {
   balancePaise: number;
   trainingComplete: boolean;
   partnerCode: string | null;
+  referredByPartnerId: string | null;
+  referredByPartnerName: string | null;
+  referredByPartnerCode: string | null;
   referralEarnedPaise: number;
   referralPaidPaise: number;
 };

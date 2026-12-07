@@ -22,8 +22,8 @@ export class AdminOwnerReferralsController {
 
   @Get()
   @Header('Cache-Control', 'private, no-store')
-  async list(@Query('page') page?: string) {
-    return { success: true, data: await this.referrals.admin(page) };
+  async list(@Query('page') page?: string, @Query('search') search?: string, @Query('status') status?: string) {
+    return { success: true, data: await this.referrals.admin(page, search, status) };
   }
 
   @Post(':id/complete')

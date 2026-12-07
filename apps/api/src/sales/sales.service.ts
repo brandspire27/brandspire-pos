@@ -248,15 +248,19 @@ export class SalesService {
   async listPartners(search?: string) {
     const pattern = searchPattern(search);
     const result = await this.database.execute(
-      `SELECT p.*, ${installationSummary}, ${referralSummary}, ${trainingComplete} AS training_complete
+      `SELECT p.*, ${installationSummary}, ${referralSummary}, ${trainingComplete} AS training_complete,
+              inviter.name AS inviter_name, inviter.partner_code AS inviter_code
        FROM sales_partners p LEFT JOIN sales_installations i ON i.partner_id = p.id
+       LEFT JOIN sales_partners inviter ON inviter.id = p.referred_by_partner_id
        WHERE p.name LIKE ? ESCAPE '\\' OR p.email LIKE ? ESCAPE '\\' OR p.phone LIKE ? ESCAPE '\\'
        GROUP BY p.id ORDER BY (p.status = 'PENDING') DESC, p.created_at DESC, p.id`,
       [pattern, pattern, pattern]
     );
     return result.rows.map((row) => ({
       ...partnerFromRow(row), ...summaryFromRow(row), trainingComplete: Boolean(row.training_complete),
-      referredByPartnerId: row.referred_by_partner_id == null ? null : String(row.referred_by_partner_id)
+      referredByPartnerId: row.referred_by_partner_id == null ? null : String(row.referred_by_partner_id),
+      referredByPartnerName: row.inviter_name == null ? null : String(row.inviter_name),
+      referredByPartnerCode: row.inviter_code == null ? null : String(row.inviter_code)
     }));
   }
 
